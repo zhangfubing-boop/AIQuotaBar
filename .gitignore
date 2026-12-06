@@ -1,0 +1,11 @@
+# macOS build artifacts & local files
+*.app/
+.DS_Store
+*.icns
+*.log
+
+# Local secrets & user cookies (never commit!)
+*cookie*
+*oauth*
+*auth.json
+*.env

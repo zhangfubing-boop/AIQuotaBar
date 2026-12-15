@@ -12,6 +12,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let quotaStore = QuotaStore()
     private let networkMonitor = NetworkMonitor()
     private let systemMonitor = SystemMonitor()
+    private let historyStore = UsageHistoryStore.shared
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -27,6 +28,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             quotaStore: quotaStore,
             networkMonitor: networkMonitor,
             systemMonitor: systemMonitor,
+            historyStore: historyStore,
             onQuit: { NSApp.terminate(nil) }
         )
 
@@ -43,28 +45,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             quotaStore.$colorTheme,
             quotaStore.$coloredMenuBar
         )
-        let quotaPub = Publishers.CombineLatest3(
+        let quotaPub = Publishers.CombineLatest4(
             quotaStore.$gemini,
+            quotaStore.$antigravity,
             quotaStore.$codex,
             quotaStore.$workbuddy
         )
         let netPub = networkMonitor.$smoothedDownloadBps.combineLatest(networkMonitor.$smoothedUploadBps)
-        let sysPub = systemMonitor.$cpuPercent.combineLatest(systemMonitor.$memoryPercent)
+        let sysPub = Publishers.CombineLatest4(
+            systemMonitor.$cpuPercent,
+            systemMonitor.$gpuPercent,
+            systemMonitor.$memoryPercent,
+            systemMonitor.$geminiLatencyMs.combineLatest(systemMonitor.$codexLatencyMs)
+        )
 
         Publishers.CombineLatest4(prefsPub, quotaPub, netPub, sysPub)
             .receive(on: RunLoop.main)
             .sink { [weak self] prefs, quotas, net, sys in
+                let minLatency: Int? = {
+                    switch (sys.3.0, sys.3.1) {
+                    case let (g?, c?): return min(g, c)
+                    case let (g?, nil): return g
+                    case let (nil, c?): return c
+                    case (nil, nil): return nil
+                    }
+                }()
                 self?.updateStatusBarTitle(
                     vis: prefs.0,
                     theme: prefs.1,
                     colored: prefs.2,
                     gemini: quotas.0,
-                    codex: quotas.1,
-                    workbuddy: quotas.2,
+                    antigravity: quotas.1,
+                    codex: quotas.2,
+                    workbuddy: quotas.3,
                     dl: net.0,
                     ul: net.1,
                     cpu: sys.0,
-                    mem: sys.1
+                    gpu: sys.1,
+                    mem: sys.2,
+                    latencyMs: minLatency
                 )
             }
             .store(in: &cancellables)
@@ -74,12 +93,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             theme: quotaStore.colorTheme,
             colored: quotaStore.coloredMenuBar,
             gemini: quotaStore.gemini,
+            antigravity: quotaStore.antigravity,
             codex: quotaStore.codex,
             workbuddy: quotaStore.workbuddy,
             dl: 0,
             ul: 0,
             cpu: 0,
-            mem: 0
+            gpu: 0,
+            mem: 0,
+            latencyMs: nil
         )
     }
 
@@ -88,16 +110,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         theme: AppColorTheme,
         colored: Bool,
         gemini: ProviderQuota,
+        antigravity: ProviderQuota,
         codex: ProviderQuota,
         workbuddy: ProviderQuota,
         dl: Double,
         ul: Double,
         cpu: Int,
-        mem: Int
+        gpu: Int,
+        mem: Int,
+        latencyMs: Int?
     ) {
         guard let button = statusItem.button else { return }
 
-        // Sleek compact SF Pro with monospaced digits: crisp, compact, high-contrast
         let textFont = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
         let dotFont = NSFont.systemFont(ofSize: 8.5, weight: .bold)
         let baseTextColor = NSColor.labelColor
@@ -130,6 +154,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let pct = gemini.primaryRemaining
             let str = pct.map { "G\($0)%" } ?? "G--"
             appendDotItem(dotColor: theme.nsGeminiDot, text: str, warning: (pct ?? 100) <= 20)
+        }
+
+        if vis.showAntigravity {
+            let pct = antigravity.primaryRemaining
+            let str = pct.map { "A\($0)%" } ?? "A--"
+            appendDotItem(dotColor: theme.nsAntigravityDot, text: str, warning: (pct ?? 100) <= 20)
         }
 
         if vis.showCodex {
@@ -175,10 +205,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             result.append(NSAttributedString(string: "CPU\(cpu)%", attributes: [.font: textFont, .foregroundColor: c]))
         }
 
+        if vis.showGPU {
+            appendSpacerIfNeeded()
+            let c: NSColor = gpu >= 80 ? .systemOrange : baseTextColor
+            result.append(NSAttributedString(string: "GPU\(gpu)%", attributes: [.font: textFont, .foregroundColor: c]))
+        }
+
         if vis.showMemory {
             appendSpacerIfNeeded()
             let c: NSColor = mem >= 85 ? .systemOrange : baseTextColor
             result.append(NSAttributedString(string: "RAM\(mem)%", attributes: [.font: textFont, .foregroundColor: c]))
+        }
+
+        if vis.showLatency {
+            appendSpacerIfNeeded()
+            let str = latencyMs.map { "\($0)ms" } ?? "--ms"
+            let dotC: NSColor = {
+                guard let ms = latencyMs else { return .systemRed }
+                if ms < 300 { return .systemGreen }
+                if ms < 800 { return .systemOrange }
+                return .systemRed
+            }()
+            appendDotItem(dotColor: dotC, text: str, warning: latencyMs == nil)
         }
 
         if result.length == 0 {
@@ -233,7 +281,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func refreshFromMenu() {
-        Task { await quotaStore.refreshLive() }
+        Task {
+            await quotaStore.refreshLive()
+            await systemMonitor.probeLatencies()
+        }
     }
 
     @objc private func quitApp() {

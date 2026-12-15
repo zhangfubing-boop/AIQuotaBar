@@ -13,7 +13,7 @@ mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 echo "1. 生成专属 Retina 应用图标 (AppIcon.icns)..."
 swift "$ROOT_DIR/make_icon.swift" "$RESOURCES_DIR/AppIcon.icns"
 
-echo "2. 编译 $APP_NAME v1.2 (arm64 原生 SwiftUI)..."
+echo "2. 编译 $APP_NAME v1.3.0 正式版 (arm64 原生 SwiftUI + IOKit)..."
 swiftc \
   -O \
   -target arm64-apple-macosx14.0 \
@@ -22,10 +22,13 @@ swiftc \
   -framework Combine \
   -framework WebKit \
   -framework ServiceManagement \
+  -framework IOKit \
   "$ROOT_DIR/Sources/NetworkMonitor.swift" \
   "$ROOT_DIR/Sources/SystemMonitor.swift" \
+  "$ROOT_DIR/Sources/UsageHistoryStore.swift" \
   "$ROOT_DIR/Sources/QuotaFetchers.swift" \
   "$ROOT_DIR/Sources/GeminiWebSession.swift" \
+  "$ROOT_DIR/Sources/AntigravityWebSession.swift" \
   "$ROOT_DIR/Sources/WorkBuddyWebSession.swift" \
   "$ROOT_DIR/Sources/QuotaStore.swift" \
   "$ROOT_DIR/Sources/PopoverView.swift" \
@@ -44,9 +47,9 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << 'EOF'
     <key>CFBundleIdentifier</key>
     <string>local.aiquotabar.app</string>
     <key>CFBundleVersion</key>
-    <string>12</string>
+    <string>13</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.2</string>
+    <string>1.3.0</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleExecutable</key>
@@ -65,6 +68,5 @@ EOF
 
 echo "3. 进行本地签名..."
 codesign --force --deep --sign - "$APP_BUNDLE"
-chmod +x "$ROOT_DIR/安装并设为开机自启.command"
 
-echo "打包完成：$APP_BUNDLE"
+echo "打包完成（v1.3.0 正式版）：$APP_BUNDLE"

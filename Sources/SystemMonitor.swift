@@ -1,36 +1,71 @@
 import Foundation
 import Darwin
+import IOKit
 import Combine
 
 @MainActor
 final class SystemMonitor: ObservableObject {
     @Published var cpuPercent: Int = 0
+    @Published var gpuPercent: Int = 0
     @Published var memoryUsedGB: Double = 0
     @Published var memoryTotalGB: Double = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824.0
     @Published var memoryPercent: Int = 0
 
+    // Real-time AI endpoint round-trip latency in ms (nil = unreachable/pending)
+    @Published var geminiLatencyMs: Int? = nil
+    @Published var codexLatencyMs: Int? = nil
+
     private var prevCPUInfo: host_cpu_load_info?
-    private var timer: Timer?
+    private var sysTimer: Timer?
+    private var latencyTimer: Timer?
+
+    private static let latencySession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 4.0
+        config.timeoutIntervalForResource = 5.0
+        return URLSession(configuration: config)
+    }()
 
     init() {
-        sample()
+        sampleSystem()
         start()
+        Task { await probeLatencies() }
     }
 
     func start() {
-        timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+        sysTimer?.invalidate()
+        sysTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.sample()
+                self?.sampleSystem()
             }
         }
-        if let timer {
-            RunLoop.main.add(timer, forMode: .common)
+        if let sysTimer {
+            RunLoop.main.add(sysTimer, forMode: .common)
+        }
+
+        latencyTimer?.invalidate()
+        latencyTimer = Timer.scheduledTimer(withTimeInterval: 15.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.probeLatencies()
+            }
+        }
+        if let latencyTimer {
+            RunLoop.main.add(latencyTimer, forMode: .common)
         }
     }
 
-    private func sample() {
+    var primaryLatencyMs: Int? {
+        switch (geminiLatencyMs, codexLatencyMs) {
+        case let (g?, c?): return min(g, c)
+        case let (g?, nil): return g
+        case let (nil, c?): return c
+        case (nil, nil): return nil
+        }
+    }
+
+    private func sampleSystem() {
         sampleCPU()
+        sampleGPU()
         sampleMemory()
     }
 
@@ -58,6 +93,38 @@ final class SystemMonitor: ObservableObject {
         prevCPUInfo = cpuLoad
     }
 
+    private func sampleGPU() {
+        var iterator: io_iterator_t = 0
+        guard let matching = IOServiceMatching("IOAccelerator") else { return }
+        let status = IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator)
+        guard status == KERN_SUCCESS else { return }
+        defer { IOObjectRelease(iterator) }
+
+        var maxUtil: Int? = nil
+        var service = IOIteratorNext(iterator)
+        while service != 0 {
+            defer {
+                IOObjectRelease(service)
+                service = IOIteratorNext(iterator)
+            }
+            var propsRef: Unmanaged<CFMutableDictionary>?
+            if IORegistryEntryCreateCFProperties(service, &propsRef, kCFAllocatorDefault, 0) == KERN_SUCCESS,
+               let props = propsRef?.takeRetainedValue() as? [String: Any],
+               let perf = props["PerformanceStatistics"] as? [String: Any] {
+                let deviceUtil = (perf["Device Utilization %"] as? NSNumber)?.intValue
+                let rendererUtil = (perf["Renderer Utilization %"] as? NSNumber)?.intValue
+                let candidate = deviceUtil ?? rendererUtil
+                if let candidate {
+                    maxUtil = max(maxUtil ?? 0, candidate)
+                }
+            }
+        }
+
+        if let maxUtil {
+            gpuPercent = max(0, min(100, maxUtil))
+        }
+    }
+
     private func sampleMemory() {
         var pageSize: vm_size_t = 0
         host_page_size(mach_host_self(), &pageSize)
@@ -81,6 +148,31 @@ final class SystemMonitor: ObservableObject {
         memoryTotalGB = totalBytes / 1_073_741_824.0
         if totalBytes > 0 {
             memoryPercent = max(0, min(100, Int((usedBytes / totalBytes * 100.0).rounded())))
+        }
+    }
+
+    func probeLatencies() async {
+        async let gMs = measureLatency(urlString: "https://gemini.google.com/favicon.ico")
+        async let cMs = measureLatency(urlString: "https://chatgpt.com/favicon.ico")
+        let (g, c) = await (gMs, cMs)
+        geminiLatencyMs = g
+        codexLatencyMs = c
+    }
+
+    private func measureLatency(urlString: String) async -> Int? {
+        guard let url = URL(string: urlString) else { return nil }
+        var req = URLRequest(url: url)
+        req.httpMethod = "HEAD"
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+
+        let start = Date()
+        do {
+            let (_, resp) = try await Self.latencySession.data(for: req)
+            guard resp is HTTPURLResponse else { return nil }
+            let ms = Int((Date().timeIntervalSince(start) * 1000.0).rounded())
+            return max(1, ms)
+        } catch {
+            return nil
         }
     }
 }

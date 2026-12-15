@@ -4,6 +4,7 @@ struct PopoverView: View {
     @ObservedObject var quotaStore: QuotaStore
     @ObservedObject var networkMonitor: NetworkMonitor
     @ObservedObject var systemMonitor: SystemMonitor
+    @ObservedObject var historyStore: UsageHistoryStore
     let onQuit: () -> Void
 
     var body: some View {
@@ -11,8 +12,14 @@ struct PopoverView: View {
             headerBar
 
             GeminiCardView(quotaStore: quotaStore)
+            AntigravityCardView(quotaStore: quotaStore)
             ProviderCardView(provider: quotaStore.codex, tint: quotaStore.colorTheme.codexColor)
             WorkBuddyCardView(quotaStore: quotaStore)
+
+            if quotaStore.showHeatmap {
+                UsageHeatmapCardView(historyStore: historyStore, theme: quotaStore.colorTheme)
+            }
+
             NetworkCardView(networkMonitor: networkMonitor, theme: quotaStore.colorTheme)
             SystemCardView(systemMonitor: systemMonitor, theme: quotaStore.colorTheme)
 
@@ -23,7 +30,7 @@ struct PopoverView: View {
             footerBar
         }
         .padding(12)
-        .frame(width: 356)
+        .frame(width: 360)
         .fixedSize(horizontal: false, vertical: true)
     }
 
@@ -34,7 +41,7 @@ struct PopoverView: View {
                 .foregroundStyle(quotaStore.colorTheme.geminiColor)
             Text("AIQuotaBar")
                 .font(.system(size: 14, weight: .semibold))
-            Text("v1.2.1")
+            Text("v1.3.0")
                 .font(.system(size: 10, weight: .medium))
                 .padding(.horizontal, 6)
                 .padding(.vertical, 2)
@@ -42,6 +49,18 @@ struct PopoverView: View {
                 .foregroundStyle(quotaStore.colorTheme.geminiColor)
 
             Spacer()
+
+            Button {
+                withAnimation(.easeInOut(duration: 0.15)) {
+                    quotaStore.showHeatmap.toggle()
+                }
+            } label: {
+                Image(systemName: "square.grid.3x3.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(quotaStore.showHeatmap ? quotaStore.colorTheme.codexColor : .secondary)
+            }
+            .buttonStyle(.plain)
+            .help("展开/收起 30 天用量热力图")
 
             Button {
                 withAnimation(.easeInOut(duration: 0.15)) {
@@ -56,7 +75,10 @@ struct PopoverView: View {
             .help("自定义顶栏显示项与配色")
 
             Button {
-                Task { await quotaStore.refreshLive() }
+                Task {
+                    await quotaStore.refreshLive()
+                    await systemMonitor.probeLatencies()
+                }
             } label: {
                 Image(systemName: "arrow.clockwise")
                     .font(.system(size: 12))
@@ -65,7 +87,7 @@ struct PopoverView: View {
             }
             .buttonStyle(.plain)
             .disabled(quotaStore.isRefreshing)
-            .help("立即刷新全部额度")
+            .help("立即刷新全部额度与延迟")
         }
     }
 
@@ -77,12 +99,15 @@ struct PopoverView: View {
 
             LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
                 MenuChipToggle(title: "Gemini", color: quotaStore.colorTheme.geminiColor, isOn: $quotaStore.visibility.showGemini)
+                MenuChipToggle(title: "Antigravity", color: quotaStore.colorTheme.antigravityColor, isOn: $quotaStore.visibility.showAntigravity)
                 MenuChipToggle(title: "Codex", color: quotaStore.colorTheme.codexColor, isOn: $quotaStore.visibility.showCodex)
                 MenuChipToggle(title: "WorkBuddy", color: quotaStore.colorTheme.workbuddyColor, isOn: $quotaStore.visibility.showWorkBuddy)
                 MenuChipToggle(title: "↓ 下载", color: quotaStore.colorTheme.downloadColor, isOn: $quotaStore.visibility.showDownload)
                 MenuChipToggle(title: "↑ 上传", color: quotaStore.colorTheme.uploadColor, isOn: $quotaStore.visibility.showUpload)
                 MenuChipToggle(title: "CPU", color: .orange, isOn: $quotaStore.visibility.showCPU)
+                MenuChipToggle(title: "GPU", color: .purple, isOn: $quotaStore.visibility.showGPU)
                 MenuChipToggle(title: "内存", color: .teal, isOn: $quotaStore.visibility.showMemory)
+                MenuChipToggle(title: "延迟", color: .green, isOn: $quotaStore.visibility.showLatency)
             }
 
             Divider()
@@ -166,6 +191,52 @@ struct PopoverView: View {
         let fmt = DateFormatter()
         fmt.dateFormat = "HH:mm:ss"
         return fmt.string(from: date)
+    }
+}
+
+private struct UsageHeatmapCardView: View {
+    @ObservedObject var historyStore: UsageHistoryStore
+    let theme: AppColorTheme
+
+    private let columns = Array(repeating: GridItem(.flexible(), spacing: 4), count: 10)
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("近 30 天用量热力图")
+                    .font(.system(size: 12, weight: .semibold))
+                Spacer()
+                Text("活跃 \(historyStore.activeDaysCount) 天 · 今日 -\(historyStore.todayScore)%")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+            }
+
+            LazyVGrid(columns: columns, spacing: 4) {
+                ForEach(historyStore.days30) { day in
+                    RoundedRectangle(cornerRadius: 3, style: .continuous)
+                        .fill(cellColor(level: day.level))
+                        .frame(height: 14)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                .stroke(day.isToday ? Color.primary.opacity(0.7) : Color.clear, lineWidth: 1)
+                        )
+                        .help("\(day.dateString)：累计消耗 \(day.score)%")
+                }
+            }
+        }
+        .padding(10)
+        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    private func cellColor(level: Int) -> Color {
+        let base = theme.codexColor
+        switch level {
+        case 0: return Color.primary.opacity(0.08)
+        case 1: return base.opacity(0.28)
+        case 2: return base.opacity(0.52)
+        case 3: return base.opacity(0.76)
+        default: return base
+        }
     }
 }
 
@@ -262,10 +333,77 @@ private struct GeminiCardView: View {
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                     }
+                } else {
+                    Text("提示：个人 Google AI 账号的新版 CLI 已迁至下方 Antigravity 额度池，或可切回左侧「网页版」。")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.tertiary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             } else {
                 ForEach(provider.windows) { window in
                     QuotaBarRow(window: window, defaultTint: quotaStore.colorTheme.geminiColor)
+                }
+            }
+        }
+        .padding(10)
+        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+}
+
+private struct AntigravityCardView: View {
+    @ObservedObject var quotaStore: QuotaStore
+
+    var body: some View {
+        let provider = quotaStore.antigravity
+
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(provider.name)
+                    .font(.system(size: 13, weight: .semibold))
+                Text(provider.planName)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer()
+                Text(provider.authStatus)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(provider.isConnected ? Color.green : Color.orange)
+            }
+
+            if provider.windows.isEmpty {
+                if let err = provider.errorMessage {
+                    Text(err)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+
+                HStack(spacing: 8) {
+                    Button {
+                        AntigravityWebSession.shared.openLoginWindow()
+                    } label: {
+                        Label("登录 Antigravity", systemImage: "safari")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(quotaStore.colorTheme.antigravityColor)
+                    .controlSize(.small)
+
+                    Button {
+                        AntigravityWebSession.shared.promptPasteCookie()
+                    } label: {
+                        Text("粘贴 Cookie")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            } else {
+                ForEach(provider.windows) { window in
+                    QuotaBarRow(window: window, defaultTint: quotaStore.colorTheme.antigravityColor)
                 }
             }
         }
@@ -466,7 +604,7 @@ private struct NetworkCardView: View {
             }
 
             NetworkSparklineView(samples: networkMonitor.history, dlColor: theme.downloadColor, ulColor: theme.uploadColor)
-                .frame(height: 38)
+                .frame(height: 36)
         }
         .padding(10)
         .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -478,41 +616,98 @@ private struct SystemCardView: View {
     let theme: AppColorTheme
 
     var body: some View {
-        HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Image(systemName: "cpu")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(theme.geminiColor)
-                    Text("CPU")
-                        .font(.system(size: 11, weight: .medium))
-                    Spacer()
-                    Text("\(systemMonitor.cpuPercent)%")
-                        .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                }
-                MiniBar(percent: systemMonitor.cpuPercent, color: systemMonitor.cpuPercent >= 80 ? .orange : theme.geminiColor)
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 6) {
+                MetricMiniCard(
+                    icon: "cpu",
+                    label: "CPU",
+                    value: "\(systemMonitor.cpuPercent)%",
+                    percent: systemMonitor.cpuPercent,
+                    color: systemMonitor.cpuPercent >= 80 ? .orange : theme.geminiColor
+                )
+                MetricMiniCard(
+                    icon: "gpu",
+                    label: "GPU",
+                    value: "\(systemMonitor.gpuPercent)%",
+                    percent: systemMonitor.gpuPercent,
+                    color: systemMonitor.gpuPercent >= 80 ? .orange : .purple
+                )
+                MetricMiniCard(
+                    icon: "memorychip",
+                    label: "内存",
+                    value: String(format: "%.0f/%.0fG", systemMonitor.memoryUsedGB, systemMonitor.memoryTotalGB),
+                    percent: systemMonitor.memoryPercent,
+                    color: systemMonitor.memoryPercent >= 85 ? .orange : theme.codexColor
+                )
             }
-            .padding(8)
-            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
 
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Image(systemName: "memorychip")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(theme.codexColor)
-                    Text("内存")
-                        .font(.system(size: 11, weight: .medium))
-                    Spacer()
-                    Text(String(format: "%.1f/%.0fG", systemMonitor.memoryUsedGB, systemMonitor.memoryTotalGB))
-                        .font(.system(size: 10, weight: .semibold).monospacedDigit())
+            HStack(spacing: 10) {
+                HStack(spacing: 4) {
+                    Image(systemName: "antenna.radiowaves.left.and.right")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                    Text("接口延迟")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
                 }
-                MiniBar(percent: systemMonitor.memoryPercent, color: systemMonitor.memoryPercent >= 85 ? .orange : theme.codexColor)
+                Spacer()
+                LatencyBadge(label: "Gemini", ms: systemMonitor.geminiLatencyMs)
+                LatencyBadge(label: "Codex", ms: systemMonitor.codexLatencyMs)
             }
-            .padding(8)
-            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .padding(.horizontal, 4)
         }
         .padding(8)
         .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+}
+
+private struct MetricMiniCard: View {
+    let icon: String
+    let label: String
+    let value: String
+    let percent: Int
+    let color: Color
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 3) {
+                Image(systemName: icon)
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(color)
+                Text(label)
+                    .font(.system(size: 10, weight: .medium))
+                Spacer()
+                Text(value)
+                    .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                    .lineLimit(1)
+            }
+            MiniBar(percent: percent, color: color)
+        }
+        .padding(7)
+        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+}
+
+private struct LatencyBadge: View {
+    let label: String
+    let ms: Int?
+
+    private var dotColor: Color {
+        guard let ms else { return .red }
+        if ms < 300 { return .green }
+        if ms < 800 { return .orange }
+        return .red
+    }
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Circle()
+                .fill(dotColor)
+                .frame(width: 6, height: 6)
+            Text(ms.map { "\(label) \($0)ms" } ?? "\(label) 超时")
+                .font(.system(size: 10, weight: .medium).monospacedDigit())
+                .foregroundStyle(.secondary)
+        }
     }
 }
 

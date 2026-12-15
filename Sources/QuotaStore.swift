@@ -19,6 +19,14 @@ enum AppColorTheme: String, CaseIterable, Identifiable {
         }
     }
 
+    var antigravityColor: Color {
+        switch self {
+        case .vibrant: return .indigo
+        case .ocean: return .teal
+        case .minimal: return .primary.opacity(0.68)
+        }
+    }
+
     var codexColor: Color {
         switch self {
         case .vibrant: return .green
@@ -51,11 +59,18 @@ enum AppColorTheme: String, CaseIterable, Identifiable {
         }
     }
 
-    // High-contrast bright dot colors that stay crisp on macOS translucent menu bars
     var nsGeminiDot: NSColor {
         switch self {
         case .vibrant: return NSColor(calibratedRed: 0.32, green: 0.72, blue: 1.0, alpha: 1.0)
         case .ocean: return NSColor(calibratedRed: 0.30, green: 0.85, blue: 0.96, alpha: 1.0)
+        case .minimal: return .labelColor
+        }
+    }
+
+    var nsAntigravityDot: NSColor {
+        switch self {
+        case .vibrant: return NSColor(calibratedRed: 0.58, green: 0.44, blue: 1.0, alpha: 1.0)
+        case .ocean: return NSColor(calibratedRed: 0.22, green: 0.82, blue: 0.80, alpha: 1.0)
         case .minimal: return .labelColor
         }
     }
@@ -95,12 +110,15 @@ enum AppColorTheme: String, CaseIterable, Identifiable {
 
 struct MenuBarVisibility: Equatable {
     var showGemini: Bool
+    var showAntigravity: Bool
     var showCodex: Bool
     var showWorkBuddy: Bool
     var showDownload: Bool
     var showUpload: Bool
     var showCPU: Bool
+    var showGPU: Bool
     var showMemory: Bool
+    var showLatency: Bool
 }
 
 enum GeminiSourceMode: String, CaseIterable, Identifiable {
@@ -152,12 +170,15 @@ final class QuotaStore: ObservableObject {
         didSet {
             let d = UserDefaults.standard
             d.set(visibility.showGemini, forKey: "vis_showGemini")
+            d.set(visibility.showAntigravity, forKey: "vis_showAntigravity")
             d.set(visibility.showCodex, forKey: "vis_showCodex")
             d.set(visibility.showWorkBuddy, forKey: "vis_showWorkBuddy")
             d.set(visibility.showDownload, forKey: "vis_showDownload")
             d.set(visibility.showUpload, forKey: "vis_showUpload")
             d.set(visibility.showCPU, forKey: "vis_showCPU")
+            d.set(visibility.showGPU, forKey: "vis_showGPU")
             d.set(visibility.showMemory, forKey: "vis_showMemory")
+            d.set(visibility.showLatency, forKey: "vis_showLatency")
         }
     }
     @Published var colorTheme: AppColorTheme {
@@ -167,6 +188,7 @@ final class QuotaStore: ObservableObject {
         didSet { UserDefaults.standard.set(coloredMenuBar, forKey: "coloredMenuBar") }
     }
     @Published var showSettings: Bool = false
+    @Published var showHeatmap: Bool = true
     @Published var launchAtLogin: Bool = (SMAppService.mainApp.status == .enabled)
     @Published var geminiSource: GeminiSourceMode {
         didSet {
@@ -187,6 +209,7 @@ final class QuotaStore: ObservableObject {
     @Published var isDemoMode: Bool = false
     @Published var isRefreshing: Bool = false
     @Published var gemini: ProviderQuota
+    @Published var antigravity: ProviderQuota
     @Published var codex: ProviderQuota
     @Published var workbuddy: ProviderQuota
     @Published var lastUpdated: Date?
@@ -201,12 +224,15 @@ final class QuotaStore: ObservableObject {
 
         self.visibility = MenuBarVisibility(
             showGemini: boolDefault("vis_showGemini", defaultValue: true),
+            showAntigravity: boolDefault("vis_showAntigravity", defaultValue: true),
             showCodex: boolDefault("vis_showCodex", defaultValue: true),
             showWorkBuddy: boolDefault("vis_showWorkBuddy", defaultValue: true),
             showDownload: boolDefault("vis_showDownload", defaultValue: true),
             showUpload: boolDefault("vis_showUpload", defaultValue: false),
             showCPU: boolDefault("vis_showCPU", defaultValue: false),
-            showMemory: boolDefault("vis_showMemory", defaultValue: false)
+            showGPU: boolDefault("vis_showGPU", defaultValue: false),
+            showMemory: boolDefault("vis_showMemory", defaultValue: false),
+            showLatency: boolDefault("vis_showLatency", defaultValue: false)
         )
 
         self.coloredMenuBar = boolDefault("coloredMenuBar", defaultValue: true)
@@ -237,6 +263,16 @@ final class QuotaStore: ObservableObject {
             windows: [],
             errorMessage: nil
         )
+        self.antigravity = ProviderQuota(
+            id: "antigravity",
+            name: "Antigravity",
+            shortTag: "A",
+            planName: "Antigravity / agy",
+            authStatus: "读取中...",
+            isConnected: false,
+            windows: [],
+            errorMessage: nil
+        )
         self.codex = ProviderQuota(
             id: "codex",
             name: "ChatGPT Codex",
@@ -262,12 +298,21 @@ final class QuotaStore: ObservableObject {
             guard let self, !self.isDemoMode, self.geminiSource == .web else { return }
             self.applyGeminiResult(result)
             self.lastUpdated = Date()
+            self.recordHistory()
+        }
+
+        AntigravityWebSession.shared.setLiveUpdateHandler { [weak self] result in
+            guard let self, !self.isDemoMode else { return }
+            self.applyAntigravityResult(result)
+            self.lastUpdated = Date()
+            self.recordHistory()
         }
 
         WorkBuddyWebSession.shared.setLiveUpdateHandler { [weak self] result in
             guard let self, !self.isDemoMode else { return }
             self.applyWorkBuddyResult(result)
             self.lastUpdated = Date()
+            self.recordHistory()
         }
 
         startPolling()
@@ -295,6 +340,7 @@ final class QuotaStore: ObservableObject {
         let currentSource = geminiSource
         let currentRegion = workbuddyRegion
         async let codexRes = QuotaFetchers.fetchCodex()
+        async let agyRes = AntigravityWebSession.shared.fetchSilently()
         async let wbRes = WorkBuddyWebSession.shared.fetchSilently(region: currentRegion)
         let geminiRes: LiveQuotaResult
         if currentSource == .web {
@@ -302,11 +348,13 @@ final class QuotaStore: ObservableObject {
         } else {
             geminiRes = await QuotaFetchers.fetchGemini()
         }
+        let a = await agyRes
         let c = await codexRes
         let w = await wbRes
 
         if !isDemoMode {
             applyGeminiResult(geminiRes)
+            applyAntigravityResult(a)
             applyWorkBuddyResult(w)
             codex = ProviderQuota(
                 id: "codex",
@@ -319,6 +367,7 @@ final class QuotaStore: ObservableObject {
                 errorMessage: c.errorMessage
             )
             lastUpdated = Date()
+            recordHistory()
         }
     }
 
@@ -339,6 +388,7 @@ final class QuotaStore: ObservableObject {
         if !isDemoMode {
             applyGeminiResult(res)
             lastUpdated = Date()
+            recordHistory()
         }
     }
 
@@ -358,6 +408,34 @@ final class QuotaStore: ObservableObject {
         if !isDemoMode {
             applyWorkBuddyResult(res)
             lastUpdated = Date()
+            recordHistory()
+        }
+    }
+
+    private func recordHistory() {
+        UsageHistoryStore.shared.recordSnapshot(
+            geminiPct: gemini.primaryRemaining,
+            codexPct: codex.primaryRemaining,
+            workbuddyPct: workbuddy.primaryRemaining
+        )
+    }
+
+    func refreshAntigravityOnly() async {
+        antigravity = ProviderQuota(
+            id: "antigravity",
+            name: "Antigravity",
+            shortTag: "A",
+            planName: "Antigravity / agy",
+            authStatus: "读取中...",
+            isConnected: false,
+            windows: [],
+            errorMessage: nil
+        )
+        let res = await AntigravityWebSession.shared.fetchSilently()
+        if !isDemoMode {
+            applyAntigravityResult(res)
+            lastUpdated = Date()
+            recordHistory()
         }
     }
 
@@ -371,6 +449,19 @@ final class QuotaStore: ObservableObject {
             isConnected: g.isLive,
             windows: g.windows,
             errorMessage: g.errorMessage
+        )
+    }
+
+    private func applyAntigravityResult(_ a: LiveQuotaResult) {
+        antigravity = ProviderQuota(
+            id: "antigravity",
+            name: "Antigravity",
+            shortTag: "A",
+            planName: a.planName,
+            authStatus: a.statusText,
+            isConnected: a.isLive,
+            windows: a.windows,
+            errorMessage: a.errorMessage
         )
     }
 

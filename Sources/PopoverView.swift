@@ -41,7 +41,7 @@ struct PopoverView: View {
                 .foregroundStyle(quotaStore.colorTheme.geminiColor)
             Text("AIQuotaBar")
                 .font(.system(size: 14, weight: .semibold))
-            Text("v1.3.0")
+            Text("v1.3.1")
                 .font(.system(size: 10, weight: .medium))
                 .padding(.horizontal, 6)
                 .padding(.vertical, 2)

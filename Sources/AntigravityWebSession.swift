@@ -6,7 +6,7 @@ import Foundation
 final class AntigravityWebSession: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSWindowDelegate {
     static let shared = AntigravityWebSession()
 
-    private let portalURL = URL(string: "https://antigravity.google.com")!
+    private let defaultPortalURL = URL(string: "https://antigravity.google.com")!
     private let safariUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
 
     private var loginWindow: NSWindow?
@@ -17,6 +17,18 @@ final class AntigravityWebSession: NSObject, WKScriptMessageHandler, WKNavigatio
     private var hiddenPollTask: Task<Void, Never>?
     private var pendingContinuation: CheckedContinuation<LiveQuotaResult, Never>?
     private var onLiveUpdate: ((LiveQuotaResult) -> Void)?
+
+    private var lastLiveResult: LiveQuotaResult?
+    private var lastLiveAt: Date?
+
+    private var lastUsageURL: URL {
+        if let saved = UserDefaults.standard.string(forKey: "antigravity_last_usage_url"),
+           let url = URL(string: saved),
+           (url.host ?? "").lowercased().contains("antigravity.google") {
+            return url
+        }
+        return defaultPortalURL
+    }
 
     private var cookieFilePath: String {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
@@ -46,7 +58,7 @@ final class AntigravityWebSession: NSObject, WKScriptMessageHandler, WKNavigatio
             backing: .buffered,
             defer: false
         )
-        win.title = "登录 Antigravity（打开设置/用量页后自动同步）"
+        win.title = "登录 Antigravity（打开 Settings → Models 后自动同步）"
         win.center()
         win.isReleasedWhenClosed = false
         win.delegate = self
@@ -56,7 +68,7 @@ final class AntigravityWebSession: NSObject, WKScriptMessageHandler, WKNavigatio
         win.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
 
-        webView.load(URLRequest(url: portalURL))
+        webView.load(URLRequest(url: lastUsageURL))
         startLoginWindowPolling()
     }
 
@@ -171,6 +183,8 @@ final class AntigravityWebSession: NSObject, WKScriptMessageHandler, WKNavigatio
 
         let loggedIn = await hasGoogleAuthCookies()
         if !loggedIn {
+            lastLiveResult = nil
+            lastLiveAt = nil
             return LiveQuotaResult(
                 planName: "Antigravity / agy",
                 statusText: "未登录",
@@ -182,11 +196,8 @@ final class AntigravityWebSession: NSObject, WKScriptMessageHandler, WKNavigatio
 
         if let old = pendingContinuation {
             pendingContinuation = nil
-            old.resume(returning: LiveQuotaResult(
-                planName: "Antigravity / agy",
+            old.resume(returning: cachedOrFallbackResult(
                 statusText: "已取消",
-                isLive: false,
-                windows: [],
                 errorMessage: "已发起新的刷新请求"
             ))
         }
@@ -197,15 +208,17 @@ final class AntigravityWebSession: NSObject, WKScriptMessageHandler, WKNavigatio
             let webView = makeConfiguredWebView()
             webView.navigationDelegate = self
             self.hiddenWebView = webView
-            webView.load(URLRequest(url: portalURL))
+            webView.load(URLRequest(url: lastUsageURL))
 
             hiddenPollTask?.cancel()
             hiddenPollTask = Task { @MainActor [weak self] in
-                for _ in 0..<18 {
+                for step in 0..<20 {
                     try? await Task.sleep(nanoseconds: 1_000_000_000)
                     guard let self, self.pendingContinuation != nil, let wv = self.hiddenWebView else { return }
                     let urlStr = wv.url?.absoluteString.lowercased() ?? ""
                     if urlStr.contains("accounts.google.com") {
+                        self.lastLiveResult = nil
+                        self.lastLiveAt = nil
                         self.finishPending(with: LiveQuotaResult(
                             planName: "Antigravity / agy",
                             statusText: "登录已失效",
@@ -216,19 +229,46 @@ final class AntigravityWebSession: NSObject, WKScriptMessageHandler, WKNavigatio
                         return
                     }
                     if urlStr.contains("antigravity.google") {
+                        if step == 3 || step == 7 || step == 12 {
+                            _ = try? await wv.evaluateJavaScript(Self.autoOpenModelsJS)
+                        }
                         await self.scrapeDOM(from: wv, isLoginWindow: false)
                     }
                 }
                 guard let self, self.pendingContinuation != nil else { return }
-                self.finishPending(with: LiveQuotaResult(
-                    planName: "Antigravity / agy",
+                self.finishPending(with: self.cachedOrFallbackResult(
                     statusText: "待打开用量页",
-                    isLive: false,
-                    windows: [],
-                    errorMessage: "后台暂未捕获到额度接口；请点「登录 Antigravity」并在窗口内打开 Settings → Models / Usage 即可自动同步"
+                    errorMessage: "后台暂未自动打开 Models 面板；请点「登录 Antigravity」打开 Settings → Models 即可同步"
                 ))
             }
         }
+    }
+
+    private func cachedOrFallbackResult(statusText: String, errorMessage: String) -> LiveQuotaResult {
+        if let cached = lastLiveResult {
+            let timeStr: String
+            if let at = lastLiveAt {
+                let fmt = DateFormatter()
+                fmt.dateFormat = "HH:mm"
+                timeStr = "已同步 \(fmt.string(from: at))"
+            } else {
+                timeStr = "已同步"
+            }
+            return LiveQuotaResult(
+                planName: cached.planName,
+                statusText: timeStr,
+                isLive: true,
+                windows: cached.windows,
+                errorMessage: nil
+            )
+        }
+        return LiveQuotaResult(
+            planName: "Antigravity / agy",
+            statusText: statusText,
+            isLive: false,
+            windows: [],
+            errorMessage: errorMessage
+        )
     }
 
     private func finishPending(with result: LiveQuotaResult) {
@@ -256,7 +296,7 @@ final class AntigravityWebSession: NSObject, WKScriptMessageHandler, WKNavigatio
         controller.addUserScript(script)
         config.userContentController = controller
 
-        let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 980, height: 720), configuration: config)
+        let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 1080, height: 760), configuration: config)
         webView.customUserAgent = safariUA
         return webView
     }
@@ -266,6 +306,10 @@ final class AntigravityWebSession: NSObject, WKScriptMessageHandler, WKNavigatio
               let data = raw.data(using: .utf8),
               let payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return
+        }
+        if let currentURL = webView.url?.absoluteString,
+           currentURL.lowercased().contains("antigravity.google") {
+            UserDefaults.standard.set(currentURL, forKey: "antigravity_last_usage_url")
         }
         handleInterceptedPayload(payload, fromLoginWindow: isLoginWindow)
     }
@@ -281,6 +325,8 @@ final class AntigravityWebSession: NSObject, WKScriptMessageHandler, WKNavigatio
 
     private func handleInterceptedPayload(_ payload: [String: Any], fromLoginWindow: Bool) {
         guard let result = parseWebPayload(payload), !result.windows.isEmpty else { return }
+        self.lastLiveResult = result
+        self.lastLiveAt = Date()
         if fromLoginWindow {
             loginWindow?.title = "✅ 已同步 Antigravity 额度（可关闭此窗口）"
         }
@@ -319,18 +365,38 @@ final class AntigravityWebSession: NSObject, WKScriptMessageHandler, WKNavigatio
                 let lower = rawType.lowercased()
                 let title: String
                 let defaultWindowSec: Double
-                if lower.contains("claude") || lower.contains("partner") || lower.contains("third") || lower.contains("第三方") {
-                    title = "第三方模型池"
+                switch lower {
+                case "gemini_5h":
+                    title = "Gemini 5 小时"
                     defaultWindowSec = 18000
-                } else if lower.contains("week") || lower.contains("每周") {
-                    title = "每周限额"
+                case "gemini_weekly":
+                    title = "Gemini 每周"
                     defaultWindowSec = 604800
-                } else if lower.contains("5h") || lower.contains("five") || lower.contains("gemini") || lower.contains("当前") {
-                    title = "Gemini 模型池 (5h)"
+                case "partner_5h":
+                    title = "Claude/GPT 5 小时"
                     defaultWindowSec = 18000
-                } else {
-                    title = rawType.isEmpty ? "当前额度" : rawType
-                    defaultWindowSec = 18000
+                case "partner_weekly":
+                    title = "Claude/GPT 每周"
+                    defaultWindowSec = 604800
+                default:
+                    if lower.contains("claude") || lower.contains("gpt") || lower.contains("partner") || lower.contains("third") || lower.contains("第三方") {
+                        if lower.contains("week") || lower.contains("每周") {
+                            title = "Claude/GPT 每周"
+                            defaultWindowSec = 604800
+                        } else {
+                            title = "Claude/GPT 5 小时"
+                            defaultWindowSec = 18000
+                        }
+                    } else if lower.contains("week") || lower.contains("每周") {
+                        title = "Gemini 每周"
+                        defaultWindowSec = 604800
+                    } else if lower.contains("5h") || lower.contains("five") || lower.contains("gemini") || lower.contains("当前") {
+                        title = "Gemini 5 小时"
+                        defaultWindowSec = 18000
+                    } else {
+                        title = rawType.isEmpty ? "当前额度" : rawType
+                        defaultWindowSec = 18000
+                    }
                 }
 
                 guard !seenTitles.contains(title) else { continue }
@@ -358,7 +424,7 @@ final class AntigravityWebSession: NSObject, WKScriptMessageHandler, WKNavigatio
     }
 
     private func formatWebReset(_ raw: String?, windowSec: Double) -> (String, Int) {
-        guard let raw, !raw.isEmpty else { return ("网页已同步", 50) }
+        guard let raw, !raw.isEmpty else { return ("满额未消耗", 50) }
 
         let fmtFrac = ISO8601DateFormatter()
         fmtFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -378,6 +444,12 @@ final class AntigravityWebSession: NSObject, WKScriptMessageHandler, WKNavigatio
             return (formatCountdown(seconds: sec), pace)
         }
 
+        // Parse English relative durations such as "14 hours, 3 minutes" or "2 days, 5 hours"
+        if let sec = parseEnglishDurationSeconds(raw) {
+            let pace = max(0, min(100, Int((Double(sec) / windowSec * 100.0).rounded())))
+            return (formatCountdown(seconds: sec), pace)
+        }
+
         let clean = raw
             .replacingOccurrences(of: "重置时间：", with: "")
             .replacingOccurrences(of: "重置时间:", with: "")
@@ -388,6 +460,30 @@ final class AntigravityWebSession: NSObject, WKScriptMessageHandler, WKNavigatio
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
         return (clean.isEmpty ? "网页已同步" : "\(clean) 重置", 50)
+    }
+
+    private func parseEnglishDurationSeconds(_ text: String) -> Int? {
+        let lower = text.lowercased()
+        let pattern = #"(\d+)\s*(day|days|d|hour|hours|hr|hrs|h|minute|minutes|min|mins|m)\b"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        let ns = lower as NSString
+        let matches = regex.matches(in: lower, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return nil }
+
+        var total = 0
+        for m in matches {
+            let numStr = ns.substring(with: m.range(at: 1))
+            let unit = ns.substring(with: m.range(at: 2))
+            guard let v = Int(numStr) else { continue }
+            if unit.hasPrefix("d") {
+                total += v * 86400
+            } else if unit.hasPrefix("h") {
+                total += v * 3600
+            } else if unit.hasPrefix("m") {
+                total += v * 60
+            }
+        }
+        return total > 0 ? total : nil
     }
 
     private func formatCountdown(seconds: Int) -> String {
@@ -405,6 +501,37 @@ final class AntigravityWebSession: NSObject, WKScriptMessageHandler, WKNavigatio
     }
 
     // MARK: - Injected JavaScript
+
+    private static let autoOpenModelsJS = """
+    (function() {
+      try {
+        var text = document.body ? document.body.innerText : '';
+        if (/Models\\s*&\\s*Usage|Five Hour Limit Remaining|Weekly Limit Remaining/i.test(text)) {
+          return 'already_open';
+        }
+        var clickable = Array.from(document.querySelectorAll('button, a, [role="button"], [role="menuitem"], [role="tab"]'));
+        var modelsTab = clickable.find(function(el) {
+          var t = (el.innerText || el.getAttribute('aria-label') || '').trim();
+          return /^Models$/i.test(t) || /^Models\\s*&\\s*Usage$/i.test(t);
+        });
+        if (modelsTab) {
+          modelsTab.click();
+          return 'clicked_models';
+        }
+        var settingsBtn = clickable.find(function(el) {
+          var t = (el.innerText || el.getAttribute('aria-label') || el.getAttribute('title') || '').trim();
+          return /settings|设置/i.test(t);
+        });
+        if (settingsBtn) {
+          settingsBtn.click();
+          return 'clicked_settings';
+        }
+        return 'not_found';
+      } catch (e) {
+        return 'err';
+      }
+    })();
+    """
 
     private static let hookJS = """
     (function() {
@@ -447,7 +574,7 @@ final class AntigravityWebSession: NSObject, WKScriptMessageHandler, WKNavigatio
 
       function tryExtract(text) {
         if (!text || typeof text !== 'string' || text.length < 20) return;
-        if (!/(remainingFraction|percentageUsed|usedFraction|remainingPercent|windowRefreshesAt|resetTime|retrieveUserQuota|getUsageInfo|quota)/i.test(text)) return;
+        if (!/(remainingFraction|percentageUsed|usedFraction|remainingPercent|windowRefreshesAt|resetTime|retrieveUserQuota|getUsageInfo)/i.test(text)) return;
         try {
           var cleaned = text.replace(/^\\)\\]\\}'\\s*/, '');
           var obj = JSON.parse(cleaned);
@@ -456,7 +583,7 @@ final class AntigravityWebSession: NSObject, WKScriptMessageHandler, WKNavigatio
           if (pools.length > 0 && window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.antigravityUsage) {
             window.webkit.messageHandlers.antigravityUsage.postMessage({
               source: 'network',
-              planName: 'Antigravity / agy',
+              planName: '',
               pools: pools
             });
           }
@@ -486,6 +613,10 @@ final class AntigravityWebSession: NSObject, WKScriptMessageHandler, WKNavigatio
     })();
     """
 
+    // Tailored for Antigravity "Models & Usage" modal:
+    // "Your plan: Google AI Pro"
+    // "Gemini Models" -> "Weekly Limit Remaining ... 98%" & "Five Hour Limit Remaining ... 100%"
+    // "Claude and GPT models" -> "Weekly Limit Remaining ... 100%" & "Five Hour Limit Remaining ... 100%"
     private static let domExtractJS = """
     (function() {
       try {
@@ -493,50 +624,64 @@ final class AntigravityWebSession: NSObject, WKScriptMessageHandler, WKNavigatio
         if (!text || text.length < 20) return '';
 
         var planName = 'Antigravity / agy';
-        if (/Google AI Ultra|ULTRA/i.test(text)) planName = 'Antigravity Ultra';
-        else if (/Google AI Pro|\\bPRO\\b/i.test(text)) planName = 'Antigravity Pro';
-        else if (/Google AI Plus|\\bPLUS\\b/i.test(text)) planName = 'Antigravity Plus';
-
-        function parseChunk(sub) {
-          var remMatch = sub.match(/(?:剩余|remaining|left)\\s*(\\d{1,3})\\s*%|(\\d{1,3})\\s*%\\s*(?:remaining|left|剩余)/i);
-          var usedMatch = sub.match(/(?:已使用|used)\\s*(\\d{1,3})\\s*%|(\\d{1,3})\\s*%\\s*(?:used|已使用)/i);
-          var remPct = null;
-          if (remMatch) {
-            remPct = parseInt(remMatch[1] || remMatch[2], 10);
-          } else if (usedMatch) {
-            remPct = 100 - parseInt(usedMatch[1] || usedMatch[2], 10);
-          }
-          if (remPct === null || isNaN(remPct)) return null;
-          var resetMatch = sub.match(/(?:重置时间[：:]\\s*|Resets\\s+(?:in\\s+|at\\s+)?|Refreshes\\s+(?:in\\s+|at\\s+)?)([^\\n]+)/i);
-          var resetAt = resetMatch ? resetMatch[1].trim() : '';
-          return { remainingPercent: Math.max(0, Math.min(100, remPct)), resetAt: resetAt };
+        var exactPlan = text.match(/Your plan\\s*:\\s*([^\\n]+)/i) || text.match(/当前方案[：:]\\s*([^\\n]+)/i);
+        if (exactPlan && exactPlan[1]) {
+          planName = exactPlan[1].trim();
         }
 
-        function extractSection(startRegex, stopRegex) {
-          var startMatch = text.match(startRegex);
-          if (!startMatch) return null;
-          var sub = text.slice(startMatch.index);
+        function extractWindow(sectionText, startRegex, stopRegex) {
+          var m = sectionText.match(startRegex);
+          if (!m) return null;
+          var sub = sectionText.slice(m.index + m[0].length);
           if (stopRegex) {
-            var stopMatch = sub.slice(startMatch[0].length).match(stopRegex);
-            if (stopMatch) sub = sub.slice(0, startMatch[0].length + stopMatch.index);
+            var sm = sub.match(stopRegex);
+            if (sm) sub = sub.slice(0, sm.index);
           }
-          return parseChunk(sub.slice(0, 320));
+          sub = sub.slice(0, 260);
+          var pctMatch = sub.match(/(\\d{1,3})\\s*%/);
+          if (!pctMatch) return null;
+          var pct = parseInt(pctMatch[1], 10);
+          if (isNaN(pct)) return null;
+
+          var resetAt = '';
+          var refreshMatch = sub.match(/refresh(?:es)?\\s+in\\s+([^.\\n]+)/i)
+                          || sub.match(/resets?\\s+(?:in|at)\\s+([^.\\n]+)/i)
+                          || sub.match(/重置时间[：:]\\s*([^\\n]+)/i);
+          if (refreshMatch && refreshMatch[1]) {
+            resetAt = refreshMatch[1].trim();
+          }
+          return { remainingPercent: Math.max(0, Math.min(100, pct)), resetAt: resetAt };
+        }
+
+        function sliceBetween(startRegex, stopRegex) {
+          var m = text.match(startRegex);
+          if (!m) return '';
+          var sub = text.slice(m.index + m[0].length);
+          if (stopRegex) {
+            var sm = sub.match(stopRegex);
+            if (sm) sub = sub.slice(0, sm.index);
+          }
+          return sub;
         }
 
         var pools = [];
-        var geminiPool = extractSection(/Gemini\\s*(?:models|4|Pro|Flash|模型)|5-hour|当前用量|Current usage/i, /Weekly|每周|Claude|Partner|Third-party|第三方|AI Credits|额外用量/i);
-        if (geminiPool) {
-          pools.push({ type: 'gemini_5h', remainingPercent: geminiPool.remainingPercent, resetAt: geminiPool.resetAt });
+
+        var geminiSec = sliceBetween(/Gemini\\s+Models/i, /Claude\\s+and\\s+GPT\\s+models|Partner\\s+models|Third-party|AI\\s+Credits/i);
+        if (geminiSec) {
+          var g5h = extractWindow(geminiSec, /Five\\s+Hour\\s+Limit\\s+Remaining|5-hour\\s+limit/i, /Weekly\\s+Limit|Claude|AI\\s+Credits/i);
+          if (g5h) pools.push({ type: 'gemini_5h', remainingPercent: g5h.remainingPercent, resetAt: g5h.resetAt });
+
+          var gwk = extractWindow(geminiSec, /Weekly\\s+Limit\\s+Remaining|Weekly\\s+limit/i, /Five\\s+Hour\\s+Limit|Claude|AI\\s+Credits/i);
+          if (gwk) pools.push({ type: 'gemini_weekly', remainingPercent: gwk.remainingPercent, resetAt: gwk.resetAt });
         }
 
-        var weeklyPool = extractSection(/Weekly\\s*(?:limit|quota|usage)|每周限额|每周用量/i, /Claude|Partner|Third-party|第三方|AI Credits|额外用量|Upgrade/i);
-        if (weeklyPool) {
-          pools.push({ type: 'weekly', remainingPercent: weeklyPool.remainingPercent, resetAt: weeklyPool.resetAt });
-        }
+        var partnerSec = sliceBetween(/Claude\\s+and\\s+GPT\\s+models|Partner\\s+models|Third-party\\s+models/i, /AI\\s+Credits|Extra\\s+usage|Give\\s+Feedback/i);
+        if (partnerSec) {
+          var p5h = extractWindow(partnerSec, /Five\\s+Hour\\s+Limit\\s+Remaining|5-hour\\s+limit/i, /Weekly\\s+Limit|AI\\s+Credits|Give\\s+Feedback/i);
+          if (p5h) pools.push({ type: 'partner_5h', remainingPercent: p5h.remainingPercent, resetAt: p5h.resetAt });
 
-        var partnerPool = extractSection(/Claude|Partner\\s*models|Third-party|第三方模型/i, /AI Credits|额外用量|Upgrade|Settings/i);
-        if (partnerPool) {
-          pools.push({ type: 'partner', remainingPercent: partnerPool.remainingPercent, resetAt: partnerPool.resetAt });
+          var pwk = extractWindow(partnerSec, /Weekly\\s+Limit\\s+Remaining|Weekly\\s+limit/i, /Five\\s+Hour\\s+Limit|AI\\s+Credits|Give\\s+Feedback/i);
+          if (pwk) pools.push({ type: 'partner_weekly', remainingPercent: pwk.remainingPercent, resetAt: pwk.resetAt });
         }
 
         if (pools.length === 0) return '';

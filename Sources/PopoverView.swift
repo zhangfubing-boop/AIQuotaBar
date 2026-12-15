@@ -1,4 +1,12 @@
 import SwiftUI
+import AppKit
+
+private struct ScrollContentHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 520
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
 
 struct PopoverView: View {
     @ObservedObject var quotaStore: QuotaStore
@@ -7,30 +15,63 @@ struct PopoverView: View {
     @ObservedObject var historyStore: UsageHistoryStore
     let onQuit: () -> Void
 
+    private var maxScrollHeight: CGFloat {
+        let visibleH = NSScreen.main?.visibleFrame.height ?? 860
+        return max(360, min(680, visibleH - 180))
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
             headerBar
 
-            GeminiCardView(quotaStore: quotaStore)
-            AntigravityCardView(quotaStore: quotaStore)
-            ProviderCardView(provider: quotaStore.codex, tint: quotaStore.colorTheme.codexColor)
-            WorkBuddyCardView(quotaStore: quotaStore)
+            ScrollViewReader { proxy in
+                ScrollView(.vertical, showsIndicators: true) {
+                    VStack(alignment: .leading, spacing: 9) {
+                        GeminiCardView(quotaStore: quotaStore)
+                        AntigravityCardView(quotaStore: quotaStore)
+                        ProviderCardView(provider: quotaStore.codex, tint: quotaStore.colorTheme.codexColor)
+                        WorkBuddyCardView(quotaStore: quotaStore)
 
-            if quotaStore.showHeatmap {
-                UsageHeatmapCardView(historyStore: historyStore, theme: quotaStore.colorTheme)
-            }
+                        if quotaStore.showHeatmap {
+                            UsageHeatmapCardView(historyStore: historyStore, theme: quotaStore.colorTheme)
+                        }
 
-            NetworkCardView(networkMonitor: networkMonitor, theme: quotaStore.colorTheme)
-            SystemCardView(systemMonitor: systemMonitor, theme: quotaStore.colorTheme)
+                        NetworkCardView(networkMonitor: networkMonitor, theme: quotaStore.colorTheme)
+                        SystemCardView(systemMonitor: systemMonitor, theme: quotaStore.colorTheme)
 
-            if quotaStore.showSettings {
-                settingsPanel
+                        if quotaStore.showSettings {
+                            settingsPanel
+                                .id("settingsPanel")
+                        }
+                    }
+                    .padding(.trailing, 2)
+                    .background(
+                        GeometryReader { geo in
+                            Color.clear.preference(key: ScrollContentHeightKey.self, value: geo.size.height)
+                        }
+                    )
+                }
+                .frame(height: min(quotaStore.popoverContentHeight, maxScrollHeight))
+                .onPreferenceChange(ScrollContentHeightKey.self) { h in
+                    if h > 0 && abs(quotaStore.popoverContentHeight - h) > 1 {
+                        quotaStore.popoverContentHeight = h
+                    }
+                }
+                .onChange(of: quotaStore.showSettings) { _, isOpen in
+                    if isOpen {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                proxy.scrollTo("settingsPanel", anchor: .bottom)
+                            }
+                        }
+                    }
+                }
             }
 
             footerBar
         }
         .padding(12)
-        .frame(width: 360)
+        .frame(width: 364)
         .fixedSize(horizontal: false, vertical: true)
     }
 
@@ -41,7 +82,7 @@ struct PopoverView: View {
                 .foregroundStyle(quotaStore.colorTheme.geminiColor)
             Text("AIQuotaBar")
                 .font(.system(size: 14, weight: .semibold))
-            Text("v1.3.1")
+            Text("v1.3.2")
                 .font(.system(size: 10, weight: .medium))
                 .padding(.horizontal, 6)
                 .padding(.vertical, 2)

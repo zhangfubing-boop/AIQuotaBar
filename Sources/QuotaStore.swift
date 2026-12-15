@@ -189,6 +189,7 @@ final class QuotaStore: ObservableObject {
     }
     @Published var showSettings: Bool = false
     @Published var showHeatmap: Bool = true
+    @Published var popoverContentHeight: CGFloat = 560
     @Published var launchAtLogin: Bool = (SMAppService.mainApp.status == .enabled)
     @Published var geminiSource: GeminiSourceMode {
         didSet {

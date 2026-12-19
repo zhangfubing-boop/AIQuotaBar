@@ -113,19 +113,13 @@ struct MenuBarVisibility: Equatable {
     var showAntigravity: Bool
     var showCodex: Bool
     var showWorkBuddy: Bool
+    var showLMStudio: Bool
     var showDownload: Bool
     var showUpload: Bool
     var showCPU: Bool
     var showGPU: Bool
     var showMemory: Bool
     var showLatency: Bool
-}
-
-enum GeminiSourceMode: String, CaseIterable, Identifiable {
-    case web = "网页版"
-    case cli = "CLI"
-
-    var id: String { rawValue }
 }
 
 struct QuotaWindow: Identifiable, Sendable {
@@ -173,6 +167,7 @@ final class QuotaStore: ObservableObject {
             d.set(visibility.showAntigravity, forKey: "vis_showAntigravity")
             d.set(visibility.showCodex, forKey: "vis_showCodex")
             d.set(visibility.showWorkBuddy, forKey: "vis_showWorkBuddy")
+            d.set(visibility.showLMStudio, forKey: "vis_showLMStudio")
             d.set(visibility.showDownload, forKey: "vis_showDownload")
             d.set(visibility.showUpload, forKey: "vis_showUpload")
             d.set(visibility.showCPU, forKey: "vis_showCPU")
@@ -191,14 +186,6 @@ final class QuotaStore: ObservableObject {
     @Published var showHeatmap: Bool = true
     @Published var popoverContentHeight: CGFloat = 560
     @Published var launchAtLogin: Bool = (SMAppService.mainApp.status == .enabled)
-    @Published var geminiSource: GeminiSourceMode {
-        didSet {
-            UserDefaults.standard.set(geminiSource.rawValue, forKey: "geminiSourceMode")
-            if !isDemoMode {
-                Task { await refreshGeminiOnly() }
-            }
-        }
-    }
     @Published var workbuddyRegion: WorkBuddyRegion {
         didSet {
             UserDefaults.standard.set(workbuddyRegion.rawValue, forKey: "workbuddyRegion")
@@ -228,6 +215,7 @@ final class QuotaStore: ObservableObject {
             showAntigravity: boolDefault("vis_showAntigravity", defaultValue: true),
             showCodex: boolDefault("vis_showCodex", defaultValue: true),
             showWorkBuddy: boolDefault("vis_showWorkBuddy", defaultValue: true),
+            showLMStudio: boolDefault("vis_showLMStudio", defaultValue: true),
             showDownload: boolDefault("vis_showDownload", defaultValue: true),
             showUpload: boolDefault("vis_showUpload", defaultValue: false),
             showCPU: boolDefault("vis_showCPU", defaultValue: false),
@@ -241,16 +229,6 @@ final class QuotaStore: ObservableObject {
         let savedTheme = d.string(forKey: "appColorTheme")
         self.colorTheme = savedTheme.flatMap(AppColorTheme.init(rawValue:)) ?? .vibrant
 
-        let savedSource = d.string(forKey: "geminiSourceMode")
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let hasCLI = FileManager.default.fileExists(atPath: "\(home)/.gemini/oauth_creds.json")
-
-        if let savedSource, let parsed = GeminiSourceMode(rawValue: savedSource) {
-            self.geminiSource = parsed
-        } else {
-            self.geminiSource = hasCLI ? .cli : .web
-        }
-
         let savedRegion = d.string(forKey: "workbuddyRegion")
         self.workbuddyRegion = savedRegion.flatMap(WorkBuddyRegion.init(rawValue:)) ?? .cn
 
@@ -258,7 +236,7 @@ final class QuotaStore: ObservableObject {
             id: "gemini",
             name: "Gemini",
             shortTag: "G",
-            planName: hasCLI ? "Gemini CLI" : "Gemini 网页版",
+            planName: "网页版",
             authStatus: "读取中...",
             isConnected: false,
             windows: [],
@@ -296,7 +274,7 @@ final class QuotaStore: ObservableObject {
         )
 
         GeminiWebSession.shared.setLiveUpdateHandler { [weak self] result in
-            guard let self, !self.isDemoMode, self.geminiSource == .web else { return }
+            guard let self, !self.isDemoMode else { return }
             self.applyGeminiResult(result)
             self.lastUpdated = Date()
             self.recordHistory()
@@ -338,23 +316,18 @@ final class QuotaStore: ObservableObject {
         isRefreshing = true
         defer { isRefreshing = false }
 
-        let currentSource = geminiSource
         let currentRegion = workbuddyRegion
+        async let geminiRes = GeminiWebSession.shared.fetchSilently()
         async let codexRes = QuotaFetchers.fetchCodex()
         async let agyRes = AntigravityWebSession.shared.fetchSilently()
         async let wbRes = WorkBuddyWebSession.shared.fetchSilently(region: currentRegion)
-        let geminiRes: LiveQuotaResult
-        if currentSource == .web {
-            geminiRes = await GeminiWebSession.shared.fetchSilently()
-        } else {
-            geminiRes = await QuotaFetchers.fetchGemini()
-        }
+        let g = await geminiRes
         let a = await agyRes
         let c = await codexRes
         let w = await wbRes
 
         if !isDemoMode {
-            applyGeminiResult(geminiRes)
+            applyGeminiResult(g)
             applyAntigravityResult(a)
             applyWorkBuddyResult(w)
             codex = ProviderQuota(
@@ -377,15 +350,13 @@ final class QuotaStore: ObservableObject {
             id: "gemini",
             name: "Gemini",
             shortTag: "G",
-            planName: geminiSource == .web ? "Gemini 网页版" : "Gemini CLI",
+            planName: "网页版",
             authStatus: "读取中...",
             isConnected: false,
             windows: [],
             errorMessage: nil
         )
-        let res = geminiSource == .web
-            ? await GeminiWebSession.shared.fetchSilently()
-            : await QuotaFetchers.fetchGemini()
+        let res = await GeminiWebSession.shared.fetchSilently()
         if !isDemoMode {
             applyGeminiResult(res)
             lastUpdated = Date()

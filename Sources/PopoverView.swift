@@ -82,7 +82,7 @@ struct PopoverView: View {
                 .foregroundStyle(quotaStore.colorTheme.geminiColor)
             Text("AIQuotaBar")
                 .font(.system(size: 14, weight: .semibold))
-            Text("v1.3.2")
+            Text("v1.3.3")
                 .font(.system(size: 10, weight: .medium))
                 .padding(.horizontal, 6)
                 .padding(.vertical, 2)
@@ -119,6 +119,7 @@ struct PopoverView: View {
                 Task {
                     await quotaStore.refreshLive()
                     await systemMonitor.probeLatencies()
+                    await systemMonitor.probeLMStudio()
                 }
             } label: {
                 Image(systemName: "arrow.clockwise")
@@ -143,6 +144,7 @@ struct PopoverView: View {
                 MenuChipToggle(title: "Antigravity", color: quotaStore.colorTheme.antigravityColor, isOn: $quotaStore.visibility.showAntigravity)
                 MenuChipToggle(title: "Codex", color: quotaStore.colorTheme.codexColor, isOn: $quotaStore.visibility.showCodex)
                 MenuChipToggle(title: "WorkBuddy", color: quotaStore.colorTheme.workbuddyColor, isOn: $quotaStore.visibility.showWorkBuddy)
+                MenuChipToggle(title: "LM Studio", color: .mint, isOn: $quotaStore.visibility.showLMStudio)
                 MenuChipToggle(title: "↓ 下载", color: quotaStore.colorTheme.downloadColor, isOn: $quotaStore.visibility.showDownload)
                 MenuChipToggle(title: "↑ 上传", color: quotaStore.colorTheme.uploadColor, isOn: $quotaStore.visibility.showUpload)
                 MenuChipToggle(title: "CPU", color: .orange, isOn: $quotaStore.visibility.showCPU)
@@ -322,22 +324,14 @@ private struct GeminiCardView: View {
         let provider = quotaStore.gemini
 
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(provider.name)
                     .font(.system(size: 13, weight: .semibold))
-
-                Picker("", selection: $quotaStore.geminiSource) {
-                    ForEach(GeminiSourceMode.allCases) { mode in
-                        Text(mode.rawValue).tag(mode)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(width: 104)
-                .controlSize(.mini)
-
+                Text(provider.planName.isEmpty ? "网页版" : provider.planName)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
                 Spacer()
-
                 Text(provider.authStatus)
                     .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(provider.isConnected ? Color.green : Color.orange)
@@ -354,31 +348,24 @@ private struct GeminiCardView: View {
                         .controlSize(.small)
                 }
 
-                if quotaStore.geminiSource == .web {
-                    HStack(spacing: 8) {
-                        Button {
-                            GeminiWebSession.shared.openLoginWindow()
-                        } label: {
-                            Label("登录网页版", systemImage: "safari")
-                                .font(.system(size: 11, weight: .medium))
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-
-                        Button {
-                            GeminiWebSession.shared.promptPasteCookie()
-                        } label: {
-                            Text("粘贴 Cookie")
-                                .font(.system(size: 11, weight: .medium))
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+                HStack(spacing: 8) {
+                    Button {
+                        GeminiWebSession.shared.openLoginWindow()
+                    } label: {
+                        Label("登录网页版", systemImage: "safari")
+                            .font(.system(size: 11, weight: .medium))
                     }
-                } else {
-                    Text("提示：个人 Google AI 账号的新版 CLI 已迁至下方 Antigravity 额度池，或可切回左侧「网页版」。")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.tertiary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+
+                    Button {
+                        GeminiWebSession.shared.promptPasteCookie()
+                    } label: {
+                        Text("粘贴 Cookie")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
             } else {
                 ForEach(provider.windows) { window in
@@ -682,6 +669,8 @@ private struct SystemCardView: View {
                 )
             }
 
+            LMStudioStatusRow(status: systemMonitor.lmStudio)
+
             HStack(spacing: 10) {
                 HStack(spacing: 4) {
                     Image(systemName: "antenna.radiowaves.left.and.right")
@@ -726,6 +715,66 @@ private struct MetricMiniCard: View {
         }
         .padding(7)
         .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+}
+
+private struct LMStudioStatusRow: View {
+    let status: LMStudioStatus
+
+    private var dotColor: Color {
+        if !status.isOnline { return .secondary.opacity(0.45) }
+        return status.primaryModel != nil ? .mint : .orange
+    }
+
+    private var rightText: String {
+        if !status.isOnline { return "未启动" }
+        if let ms = status.latencyMs {
+            return status.primaryModel != nil ? "在线 · \(ms)ms" : "待机 · \(ms)ms"
+        }
+        return status.primaryModel != nil ? "在线" : "待机"
+    }
+
+    private var tooltipText: String {
+        if !status.isOnline {
+            return "本机 LM Studio 本地服务（localhost:1234）未运行"
+        }
+        if status.loadedModels.isEmpty {
+            return "LM Studio 服务在线，当前未加载模型"
+        }
+        let list = status.loadedModels.joined(separator: ", ")
+        if let ctx = status.contextLabel {
+            return "已加载：\(list) (\(ctx))"
+        }
+        return "已加载：\(list)"
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(dotColor)
+                .frame(width: 6, height: 6)
+            Text("LM Studio")
+                .font(.system(size: 10, weight: .semibold))
+            if let model = status.primaryModel {
+                Text(model)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.primary.opacity(0.85))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            } else {
+                Text(status.isOnline ? "未加载模型" : "本地模型离线")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 4)
+            Text(rightText)
+                .font(.system(size: 10, weight: .medium).monospacedDigit())
+                .foregroundStyle(status.isOnline ? (status.primaryModel != nil ? Color.mint : Color.orange) : Color.secondary)
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 5)
+        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .help(tooltipText)
     }
 }
 

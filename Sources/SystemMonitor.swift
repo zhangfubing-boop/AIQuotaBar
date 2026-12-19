@@ -3,6 +3,47 @@ import Darwin
 import IOKit
 import Combine
 
+struct LMStudioStatus: Equatable, Sendable {
+    var isOnline: Bool = false
+    var loadedModels: [String] = []
+    var latencyMs: Int? = nil
+    var contextLength: Int? = nil
+
+    var primaryModel: String? {
+        loadedModels.first
+    }
+
+    var primaryModelShort: String? {
+        guard let raw = loadedModels.first else { return nil }
+        let lastSeg = raw.split(separator: "/").last.map(String.init) ?? raw
+        let cleaned = lastSeg
+            .replacingOccurrences(of: "-mlx", with: "", options: .caseInsensitive)
+            .replacingOccurrences(of: "-gguf", with: "", options: .caseInsensitive)
+        if cleaned.count <= 14 {
+            return cleaned
+        }
+        return String(cleaned.prefix(13)) + "…"
+    }
+
+    var menuBarLabel: String {
+        if !isOnline {
+            return "LM 离线"
+        }
+        if let short = primaryModelShort {
+            return loadedModels.count > 1 ? "LM \(short)+\(loadedModels.count - 1)" : "LM \(short)"
+        }
+        return "LM 待机"
+    }
+
+    var contextLabel: String? {
+        guard let ctx = contextLength, ctx > 0 else { return nil }
+        if ctx >= 1024 {
+            return "\(ctx / 1024)K ctx"
+        }
+        return "\(ctx) ctx"
+    }
+}
+
 @MainActor
 final class SystemMonitor: ObservableObject {
     @Published var cpuPercent: Int = 0
@@ -15,9 +56,13 @@ final class SystemMonitor: ObservableObject {
     @Published var geminiLatencyMs: Int? = nil
     @Published var codexLatencyMs: Int? = nil
 
+    // Local LM Studio server & loaded model status (default port 1234)
+    @Published var lmStudio: LMStudioStatus = LMStudioStatus()
+
     private var prevCPUInfo: host_cpu_load_info?
     private var sysTimer: Timer?
     private var latencyTimer: Timer?
+    private var lmStudioTimer: Timer?
 
     private static let latencySession: URLSession = {
         let config = URLSessionConfiguration.ephemeral
@@ -26,10 +71,18 @@ final class SystemMonitor: ObservableObject {
         return URLSession(configuration: config)
     }()
 
+    private static let localSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 1.2
+        config.timeoutIntervalForResource = 1.8
+        return URLSession(configuration: config)
+    }()
+
     init() {
         sampleSystem()
         start()
         Task { await probeLatencies() }
+        Task { await probeLMStudio() }
     }
 
     func start() {
@@ -51,6 +104,16 @@ final class SystemMonitor: ObservableObject {
         }
         if let latencyTimer {
             RunLoop.main.add(latencyTimer, forMode: .common)
+        }
+
+        lmStudioTimer?.invalidate()
+        lmStudioTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.probeLMStudio()
+            }
+        }
+        if let lmStudioTimer {
+            RunLoop.main.add(lmStudioTimer, forMode: .common)
         }
     }
 
@@ -157,6 +220,78 @@ final class SystemMonitor: ObservableObject {
         let (g, c) = await (gMs, cMs)
         geminiLatencyMs = g
         codexLatencyMs = c
+    }
+
+    func probeLMStudio() async {
+        if let v0 = await fetchLMStudioV0() {
+            lmStudio = v0
+            return
+        }
+        if let v1 = await fetchLMStudioV1() {
+            lmStudio = v1
+            return
+        }
+        lmStudio = LMStudioStatus(isOnline: false, loadedModels: [], latencyMs: nil, contextLength: nil)
+    }
+
+    private func makeLocalURL(path: String) -> URL? {
+        var comps = URLComponents()
+        comps.scheme = "http"
+        comps.host = "localhost"
+        comps.port = 1234
+        comps.path = path
+        return comps.url
+    }
+
+    private func fetchLMStudioV0() async -> LMStudioStatus? {
+        guard let url = makeLocalURL(path: "/api/v0/models") else { return nil }
+        var req = URLRequest(url: url)
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        let start = Date()
+        do {
+            let (data, resp) = try await Self.localSession.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let list = json["data"] as? [[String: Any]] else {
+                return nil
+            }
+            let ms = max(1, Int((Date().timeIntervalSince(start) * 1000.0).rounded()))
+            var loaded: [String] = []
+            var ctxLen: Int? = nil
+            for item in list {
+                let state = (item["state"] as? String)?.lowercased() ?? ""
+                guard state == "loaded" else { continue }
+                if let id = item["id"] as? String, !id.isEmpty {
+                    loaded.append(id)
+                }
+                if ctxLen == nil, let c = item["loaded_context_length"] as? Int {
+                    ctxLen = c
+                }
+            }
+            return LMStudioStatus(isOnline: true, loadedModels: loaded, latencyMs: ms, contextLength: ctxLen)
+        } catch {
+            return nil
+        }
+    }
+
+    private func fetchLMStudioV1() async -> LMStudioStatus? {
+        guard let url = makeLocalURL(path: "/v1/models") else { return nil }
+        var req = URLRequest(url: url)
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        let start = Date()
+        do {
+            let (data, resp) = try await Self.localSession.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let list = json["data"] as? [[String: Any]] else {
+                return nil
+            }
+            let ms = max(1, Int((Date().timeIntervalSince(start) * 1000.0).rounded()))
+            let ids = list.compactMap { $0["id"] as? String }.filter { !$0.isEmpty }
+            return LMStudioStatus(isOnline: true, loadedModels: ids, latencyMs: ms, contextLength: nil)
+        } catch {
+            return nil
+        }
     }
 
     private func measureLatency(urlString: String) async -> Int? {

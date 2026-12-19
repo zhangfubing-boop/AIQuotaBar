@@ -52,11 +52,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             quotaStore.$workbuddy
         )
         let netPub = networkMonitor.$smoothedDownloadBps.combineLatest(networkMonitor.$smoothedUploadBps)
+        let latAndLM = Publishers.CombineLatest3(
+            systemMonitor.$geminiLatencyMs,
+            systemMonitor.$codexLatencyMs,
+            systemMonitor.$lmStudio
+        )
         let sysPub = Publishers.CombineLatest4(
             systemMonitor.$cpuPercent,
             systemMonitor.$gpuPercent,
             systemMonitor.$memoryPercent,
-            systemMonitor.$geminiLatencyMs.combineLatest(systemMonitor.$codexLatencyMs)
+            latAndLM
         )
 
         Publishers.CombineLatest4(prefsPub, quotaPub, netPub, sysPub)
@@ -78,6 +83,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     antigravity: quotas.1,
                     codex: quotas.2,
                     workbuddy: quotas.3,
+                    lmStudio: sys.3.2,
                     dl: net.0,
                     ul: net.1,
                     cpu: sys.0,
@@ -96,6 +102,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             antigravity: quotaStore.antigravity,
             codex: quotaStore.codex,
             workbuddy: quotaStore.workbuddy,
+            lmStudio: systemMonitor.lmStudio,
             dl: 0,
             ul: 0,
             cpu: 0,
@@ -113,6 +120,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         antigravity: ProviderQuota,
         codex: ProviderQuota,
         workbuddy: ProviderQuota,
+        lmStudio: LMStudioStatus,
         dl: Double,
         ul: Double,
         cpu: Int,
@@ -180,6 +188,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 str = "W--"
             }
             appendDotItem(dotColor: theme.nsWorkBuddyDot, text: str, warning: (pct ?? 100) <= 20)
+        }
+
+        if vis.showLMStudio {
+            let dotColor: NSColor = {
+                if !lmStudio.isOnline { return NSColor.tertiaryLabelColor }
+                return lmStudio.primaryModel != nil
+                    ? NSColor(calibratedRed: 0.20, green: 0.85, blue: 0.72, alpha: 1.0)
+                    : NSColor.systemOrange
+            }()
+            appendDotItem(dotColor: dotColor, text: lmStudio.menuBarLabel, warning: false)
         }
 
         if vis.showDownload || vis.showUpload {
@@ -284,6 +302,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Task {
             await quotaStore.refreshLive()
             await systemMonitor.probeLatencies()
+            await systemMonitor.probeLMStudio()
         }
     }
 

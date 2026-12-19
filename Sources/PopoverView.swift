@@ -82,7 +82,7 @@ struct PopoverView: View {
                 .foregroundStyle(quotaStore.colorTheme.geminiColor)
             Text("AIQuotaBar")
                 .font(.system(size: 14, weight: .semibold))
-            Text("v1.3.5")
+            Text("v1.3.6")
                 .font(.system(size: 10, weight: .medium))
                 .padding(.horizontal, 6)
                 .padding(.vertical, 2)
@@ -396,6 +396,17 @@ private struct AntigravityCardView: View {
                 Text(provider.authStatus)
                     .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(provider.isConnected ? Color.green : Color.orange)
+                if provider.isConnected {
+                    Button {
+                        AntigravityWebSession.shared.openLoginWindow()
+                    } label: {
+                        Image(systemName: "macwindow")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("打开 Antigravity 用量窗口")
+                }
             }
 
             if provider.windows.isEmpty {

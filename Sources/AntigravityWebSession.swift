@@ -13,6 +13,11 @@ final class AntigravityWebSession: NSObject, WKScriptMessageHandler, WKNavigatio
     private var loginWebView: WKWebView?
     private var loginPollTask: Task<Void, Never>?
 
+    // Keep the user's already-navigated "Models & Usage" WebView warm offscreen
+    // so 3-minute auto-refresh & manual refresh can click the in-page ↻ button directly.
+    private var warmHostWindow: NSWindow?
+    private var warmWebView: WKWebView?
+
     private var hiddenWebView: WKWebView?
     private var hiddenPollTask: Task<Void, Never>?
     private var pendingContinuation: CheckedContinuation<LiveQuotaResult, Never>?
@@ -20,6 +25,8 @@ final class AntigravityWebSession: NSObject, WKScriptMessageHandler, WKNavigatio
 
     private var lastLiveResult: LiveQuotaResult?
     private var lastLiveAt: Date?
+    private var lastLivePoolCount: Int = 0
+    private var lastDOMSyncAt: Date?
 
     private var lastUsageURL: URL {
         if let saved = UserDefaults.standard.string(forKey: "antigravity_last_usage_url"),
@@ -48,12 +55,24 @@ final class AntigravityWebSession: NSObject, WKScriptMessageHandler, WKNavigatio
             return
         }
 
-        let webView = makeConfiguredWebView()
+        // Reuse the warm WebView if we already have one on Models & Usage
+        let webView: WKWebView
+        let shouldLoad: Bool
+        if let warm = warmWebView {
+            warmWebView = nil
+            warmHostWindow?.contentView = nil
+            warmHostWindow?.orderOut(nil)
+            webView = warm
+            shouldLoad = false
+        } else {
+            webView = makeConfiguredWebView()
+            shouldLoad = true
+        }
         webView.navigationDelegate = self
         self.loginWebView = webView
 
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 980, height: 720),
+            contentRect: NSRect(x: 0, y: 0, width: 1020, height: 740),
             styleMask: [.titled, .closable, .resizable, .miniaturizable],
             backing: .buffered,
             defer: false
@@ -68,7 +87,13 @@ final class AntigravityWebSession: NSObject, WKScriptMessageHandler, WKNavigatio
         win.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
 
-        webView.load(URLRequest(url: lastUsageURL))
+        if shouldLoad {
+            webView.load(URLRequest(url: lastUsageURL))
+        } else {
+            Task {
+                _ = try? await webView.evaluateJavaScript(Self.clickRefreshModelsJS)
+            }
+        }
         startLoginWindowPolling()
     }
 
@@ -90,10 +115,43 @@ final class AntigravityWebSession: NSObject, WKScriptMessageHandler, WKNavigatio
         if (notification.object as? NSWindow) === loginWindow {
             loginPollTask?.cancel()
             loginPollTask = nil
-            loginWebView?.stopLoading()
+
+            // Preserve the live WebView in an offscreen host window if it's on antigravity.google
+            if let wv = loginWebView,
+               (wv.url?.absoluteString.lowercased() ?? "").contains("antigravity.google") {
+                loginWindow?.contentView = nil
+                parkWarmWebView(wv)
+            } else {
+                loginWebView?.stopLoading()
+            }
+
             loginWebView = nil
             loginWindow = nil
         }
+    }
+
+    private func parkWarmWebView(_ webView: WKWebView) {
+        let host: NSWindow
+        if let existing = warmHostWindow {
+            host = existing
+        } else {
+            let w = NSWindow(
+                contentRect: NSRect(x: -3000, y: -3000, width: 1080, height: 760),
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false
+            )
+            w.alphaValue = 0.0
+            w.ignoresMouseEvents = true
+            w.isReleasedWhenClosed = false
+            w.collectionBehavior = [.canJoinAllSpaces, .ignoresCycle]
+            warmHostWindow = w
+            host = w
+        }
+        webView.frame = NSRect(x: 0, y: 0, width: 1080, height: 760)
+        host.contentView = webView
+        host.orderBack(nil)
+        self.warmWebView = webView
     }
 
     // MARK: - Paste Cookie Dialog
@@ -194,6 +252,22 @@ final class AntigravityWebSession: NSObject, WKScriptMessageHandler, WKNavigatio
             )
         }
 
+        // Fast path: if we already have an active loginWebView or parked warmWebView on Models & Usage,
+        // click its in-page ↻ refresh button and scrape fresh values directly!
+        if let activeWV = loginWebView ?? warmWebView {
+            let urlStr = activeWV.url?.absoluteString.lowercased() ?? ""
+            if urlStr.contains("antigravity.google") {
+                _ = try? await activeWV.evaluateJavaScript(Self.autoOpenModelsJS)
+                _ = try? await activeWV.evaluateJavaScript(Self.clickRefreshModelsJS)
+                for _ in 0..<5 {
+                    try? await Task.sleep(nanoseconds: 1_200_000_000)
+                    if let fresh = await scrapeDOMReturningResult(from: activeWV, isLoginWindow: activeWV === loginWebView) {
+                        return fresh
+                    }
+                }
+            }
+        }
+
         if let old = pendingContinuation {
             pendingContinuation = nil
             old.resume(returning: cachedOrFallbackResult(
@@ -212,7 +286,7 @@ final class AntigravityWebSession: NSObject, WKScriptMessageHandler, WKNavigatio
 
             hiddenPollTask?.cancel()
             hiddenPollTask = Task { @MainActor [weak self] in
-                for step in 0..<20 {
+                for step in 0..<18 {
                     try? await Task.sleep(nanoseconds: 1_000_000_000)
                     guard let self, self.pendingContinuation != nil, let wv = self.hiddenWebView else { return }
                     let urlStr = wv.url?.absoluteString.lowercased() ?? ""
@@ -229,16 +303,22 @@ final class AntigravityWebSession: NSObject, WKScriptMessageHandler, WKNavigatio
                         return
                     }
                     if urlStr.contains("antigravity.google") {
-                        if step == 3 || step == 7 || step == 12 {
+                        if step == 3 || step == 7 || step == 11 {
                             _ = try? await wv.evaluateJavaScript(Self.autoOpenModelsJS)
                         }
-                        await self.scrapeDOM(from: wv, isLoginWindow: false)
+                        if let fresh = await self.scrapeDOMReturningResult(from: wv, isLoginWindow: false) {
+                            // Promote this working WebView to warmWebView so subsequent refreshes are instant!
+                            self.hiddenWebView = nil
+                            self.parkWarmWebView(wv)
+                            self.finishPending(with: fresh)
+                            return
+                        }
                     }
                 }
                 guard let self, self.pendingContinuation != nil else { return }
                 self.finishPending(with: self.cachedOrFallbackResult(
                     statusText: "待打开用量页",
-                    errorMessage: "后台暂未自动打开 Models 面板；请点「登录 Antigravity」打开 Settings → Models 即可同步"
+                    errorMessage: "后台暂未自动打开 Models 面板；请点「登录 Antigravity」打开 Settings → Models 即可自动保活并定时刷新"
                 ))
             }
         }
@@ -302,16 +382,20 @@ final class AntigravityWebSession: NSObject, WKScriptMessageHandler, WKNavigatio
     }
 
     private func scrapeDOM(from webView: WKWebView, isLoginWindow: Bool) async {
+        _ = await scrapeDOMReturningResult(from: webView, isLoginWindow: isLoginWindow)
+    }
+
+    private func scrapeDOMReturningResult(from webView: WKWebView, isLoginWindow: Bool) async -> LiveQuotaResult? {
         guard let raw = try? await webView.evaluateJavaScript(Self.domExtractJS) as? String,
               let data = raw.data(using: .utf8),
               let payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return
+            return nil
         }
         if let currentURL = webView.url?.absoluteString,
            currentURL.lowercased().contains("antigravity.google") {
             UserDefaults.standard.set(currentURL, forKey: "antigravity_last_usage_url")
         }
-        handleInterceptedPayload(payload, fromLoginWindow: isLoginWindow)
+        return handleInterceptedPayload(payload, fromLoginWindow: isLoginWindow)
     }
 
     // MARK: - Receive Intercepted Quota Payload
@@ -320,24 +404,43 @@ final class AntigravityWebSession: NSObject, WKScriptMessageHandler, WKNavigatio
         guard message.name == "antigravityUsage",
               let payload = message.body as? [String: Any] else { return }
         let fromLogin = (message.webView === loginWebView)
-        handleInterceptedPayload(payload, fromLoginWindow: fromLogin)
+        _ = handleInterceptedPayload(payload, fromLoginWindow: fromLogin)
     }
 
-    private func handleInterceptedPayload(_ payload: [String: Any], fromLoginWindow: Bool) {
-        guard let result = parseWebPayload(payload), !result.windows.isEmpty else { return }
+    @discardableResult
+    private func handleInterceptedPayload(_ payload: [String: Any], fromLoginWindow: Bool) -> LiveQuotaResult? {
+        guard let result = parseWebPayload(payload), !result.windows.isEmpty else { return nil }
+        let source = (payload["source"] as? String) ?? ""
+
+        // Avoid letting a partial network response clobber a richer DOM snapshot taken moments ago
+        if source == "network",
+           let domAt = lastDOMSyncAt,
+           Date().timeIntervalSince(domAt) < 120,
+           result.windows.count < lastLivePoolCount {
+            return nil
+        }
+
+        if source == "dom" {
+            lastDOMSyncAt = Date()
+        }
         self.lastLiveResult = result
         self.lastLiveAt = Date()
+        self.lastLivePoolCount = result.windows.count
+
         if fromLoginWindow {
-            loginWindow?.title = "✅ 已同步 Antigravity 额度（可关闭此窗口）"
+            loginWindow?.title = "✅ 已同步 Antigravity 额度（关闭窗口后仍会后台自动刷新）"
         }
         if pendingContinuation != nil {
             finishPending(with: result)
         }
         onLiveUpdate?(result)
+        return result
     }
 
     private func parseWebPayload(_ payload: [String: Any]) -> LiveQuotaResult? {
-        let planName = (payload["planName"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Antigravity / agy"
+        let planName = (payload["planName"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            ?? lastLiveResult?.planName
+            ?? "Antigravity / agy"
         var windows: [QuotaWindow] = []
         var seenTitles = Set<String>()
 
@@ -444,7 +547,6 @@ final class AntigravityWebSession: NSObject, WKScriptMessageHandler, WKNavigatio
             return (formatCountdown(seconds: sec), pace)
         }
 
-        // Parse English relative durations such as "14 hours, 3 minutes" or "2 days, 5 hours"
         if let sec = parseEnglishDurationSeconds(raw) {
             let pace = max(0, min(100, Int((Double(sec) / windowSec * 100.0).rounded())))
             return (formatCountdown(seconds: sec), pace)
@@ -502,6 +604,38 @@ final class AntigravityWebSession: NSObject, WKScriptMessageHandler, WKNavigatio
 
     // MARK: - Injected JavaScript
 
+    // Click the in-page ↻ refresh button next to "Models & Usage"
+    private static let clickRefreshModelsJS = """
+    (function() {
+      try {
+        var headings = Array.from(document.querySelectorAll('h1, h2, h3, div, span'));
+        var header = headings.find(function(el) {
+          var t = (el.innerText || '').trim();
+          return /^Models\\s*&\\s*Usage$/i.test(t) && el.children.length === 0;
+        });
+        if (header && header.parentElement) {
+          var btn = header.parentElement.querySelector('button, [role="button"], svg');
+          if (btn) {
+            btn.click();
+            return 'clicked_header_refresh';
+          }
+        }
+        var btns = Array.from(document.querySelectorAll('button, [role="button"]'));
+        var refBtn = btns.find(function(b) {
+          var label = (b.getAttribute('aria-label') || b.getAttribute('title') || b.innerText || '').toLowerCase();
+          return /refresh|reload|sync|刷新/.test(label);
+        });
+        if (refBtn) {
+          refBtn.click();
+          return 'clicked_refresh_btn';
+        }
+        return 'no_refresh_btn';
+      } catch (e) {
+        return 'err';
+      }
+    })();
+    """
+
     private static let autoOpenModelsJS = """
     (function() {
       try {
@@ -519,14 +653,15 @@ final class AntigravityWebSession: NSObject, WKScriptMessageHandler, WKNavigatio
           return 'clicked_models';
         }
         var settingsBtn = clickable.find(function(el) {
-          var t = (el.innerText || el.getAttribute('aria-label') || el.getAttribute('title') || '').trim();
-          return /settings|设置/i.test(t);
+          var t = (el.innerText || el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('data-tooltip') || '').trim();
+          return /settings|设置|preferences/i.test(t);
         });
         if (settingsBtn) {
           settingsBtn.click();
           return 'clicked_settings';
         }
-        return 'not_found';
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: ',', code: 'Comma', metaKey: true, bubbles: true }));
+        return 'dispatched_shortcut';
       } catch (e) {
         return 'err';
       }
@@ -613,10 +748,6 @@ final class AntigravityWebSession: NSObject, WKScriptMessageHandler, WKNavigatio
     })();
     """
 
-    // Tailored for Antigravity "Models & Usage" modal:
-    // "Your plan: Google AI Pro"
-    // "Gemini Models" -> "Weekly Limit Remaining ... 98%" & "Five Hour Limit Remaining ... 100%"
-    // "Claude and GPT models" -> "Weekly Limit Remaining ... 100%" & "Five Hour Limit Remaining ... 100%"
     private static let domExtractJS = """
     (function() {
       try {

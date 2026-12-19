@@ -1,10 +1,12 @@
 import Foundation
+import AppKit
 import Darwin
 import IOKit
 import Combine
 
 struct LMStudioStatus: Equatable, Sendable {
     var isOnline: Bool = false
+    var needsAuth: Bool = false
     var loadedModels: [String] = []
     var latencyMs: Int? = nil
     var contextLength: Int? = nil
@@ -28,6 +30,9 @@ struct LMStudioStatus: Equatable, Sendable {
     var menuBarLabel: String {
         if !isOnline {
             return "LM 离线"
+        }
+        if needsAuth {
+            return "LM 在线"
         }
         if let short = primaryModelShort {
             return loadedModels.count > 1 ? "LM \(short)+\(loadedModels.count - 1)" : "LM \(short)"
@@ -64,6 +69,11 @@ final class SystemMonitor: ObservableObject {
     private var latencyTimer: Timer?
     private var lmStudioTimer: Timer?
 
+    private var lmStudioTokenPath: String {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        return "\(home)/.config/aiquotabar/lmstudio_token"
+    }
+
     private static let latencySession: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 4.0
@@ -73,8 +83,9 @@ final class SystemMonitor: ObservableObject {
 
     private static let localSession: URLSession = {
         let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 1.2
-        config.timeoutIntervalForResource = 1.8
+        config.timeoutIntervalForRequest = 1.5
+        config.timeoutIntervalForResource = 2.0
+        config.connectionProxyDictionary = [:]
         return URLSession(configuration: config)
     }()
 
@@ -115,6 +126,41 @@ final class SystemMonitor: ObservableObject {
         if let lmStudioTimer {
             RunLoop.main.add(lmStudioTimer, forMode: .common)
         }
+    }
+
+    func promptLMStudioToken() {
+        let alert = NSAlert()
+        alert.messageText = "设置 LM Studio API Token"
+        alert.informativeText = "你的 LM Studio 本地服务开启了 Token 鉴权。请粘贴 LM Studio 的 API Token（仅保存在本机 0600 权限文件，不读取系统钥匙串；留空点保存可清除）。"
+        alert.addButton(withTitle: "保存并检测")
+        alert.addButton(withTitle: "取消")
+
+        let input = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 340, height: 24))
+        input.placeholderString = "例如：sk-lm-..."
+        alert.accessoryView = input
+
+        NSApp.activate(ignoringOtherApps: true)
+        let resp = alert.runModal()
+        guard resp == .alertFirstButtonReturn else { return }
+
+        let token = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if token.isEmpty {
+            try? FileManager.default.removeItem(atPath: lmStudioTokenPath)
+        } else {
+            let dir = (lmStudioTokenPath as NSString).deletingLastPathComponent
+            try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+            FileManager.default.createFile(atPath: lmStudioTokenPath, contents: Data(token.utf8), attributes: [.posixPermissions: 0o600])
+        }
+        Task { await probeLMStudio() }
+    }
+
+    private func loadLMStudioToken() -> String? {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: lmStudioTokenPath)),
+              let str = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !str.isEmpty else {
+            return nil
+        }
+        return str
     }
 
     var primaryLatencyMs: Int? {
@@ -223,15 +269,16 @@ final class SystemMonitor: ObservableObject {
     }
 
     func probeLMStudio() async {
-        if let v1 = await fetchLMStudioAPIv1() {
+        let token = loadLMStudioToken()
+        if let v1 = await fetchLMStudioAPIv1(token: token) {
             lmStudio = v1
             return
         }
-        if let v0 = await fetchLMStudioV0() {
+        if let v0 = await fetchLMStudioV0(token: token) {
             lmStudio = v0
             return
         }
-        lmStudio = LMStudioStatus(isOnline: false, loadedModels: [], latencyMs: nil, contextLength: nil)
+        lmStudio = LMStudioStatus(isOnline: false, needsAuth: false, loadedModels: [], latencyMs: nil, contextLength: nil)
     }
 
     private func makeLocalURL(path: String) -> URL? {
@@ -244,20 +291,27 @@ final class SystemMonitor: ObservableObject {
     }
 
     // LM Studio REST API v1: GET /api/v1/models
-    // Response: { "models": [ { "key": "...", "display_name": "...", "loaded_instances": [ { "id": "...", "config": { "context_length": ... } } ] } ] }
-    private func fetchLMStudioAPIv1() async -> LMStudioStatus? {
+    private func fetchLMStudioAPIv1(token: String?) async -> LMStudioStatus? {
         guard let url = makeLocalURL(path: "/api/v1/models") else { return nil }
         var req = URLRequest(url: url)
         req.cachePolicy = .reloadIgnoringLocalCacheData
+        if let token, !token.isEmpty {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
         let start = Date()
         do {
             let (data, resp) = try await Self.localSession.data(for: req)
-            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+            guard let http = resp as? HTTPURLResponse else { return nil }
+            let ms = max(1, Int((Date().timeIntervalSince(start) * 1000.0).rounded()))
+
+            if http.statusCode == 401 || http.statusCode == 403 {
+                return LMStudioStatus(isOnline: true, needsAuth: true, loadedModels: [], latencyMs: ms, contextLength: nil)
+            }
+            guard (200...299).contains(http.statusCode),
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let models = json["models"] as? [[String: Any]] else {
                 return nil
             }
-            let ms = max(1, Int((Date().timeIntervalSince(start) * 1000.0).rounded()))
             var loaded: [String] = []
             var ctxLen: Int? = nil
 
@@ -280,25 +334,33 @@ final class SystemMonitor: ObservableObject {
                     }
                 }
             }
-            return LMStudioStatus(isOnline: true, loadedModels: loaded, latencyMs: ms, contextLength: ctxLen)
+            return LMStudioStatus(isOnline: true, needsAuth: false, loadedModels: loaded, latencyMs: ms, contextLength: ctxLen)
         } catch {
             return nil
         }
     }
 
-    private func fetchLMStudioV0() async -> LMStudioStatus? {
+    private func fetchLMStudioV0(token: String?) async -> LMStudioStatus? {
         guard let url = makeLocalURL(path: "/api/v0/models") else { return nil }
         var req = URLRequest(url: url)
         req.cachePolicy = .reloadIgnoringLocalCacheData
+        if let token, !token.isEmpty {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
         let start = Date()
         do {
             let (data, resp) = try await Self.localSession.data(for: req)
-            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+            guard let http = resp as? HTTPURLResponse else { return nil }
+            let ms = max(1, Int((Date().timeIntervalSince(start) * 1000.0).rounded()))
+
+            if http.statusCode == 401 || http.statusCode == 403 {
+                return LMStudioStatus(isOnline: true, needsAuth: true, loadedModels: [], latencyMs: ms, contextLength: nil)
+            }
+            guard (200...299).contains(http.statusCode),
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let list = json["data"] as? [[String: Any]] else {
                 return nil
             }
-            let ms = max(1, Int((Date().timeIntervalSince(start) * 1000.0).rounded()))
             var loaded: [String] = []
             var ctxLen: Int? = nil
             for item in list {
@@ -311,7 +373,7 @@ final class SystemMonitor: ObservableObject {
                     ctxLen = c
                 }
             }
-            return LMStudioStatus(isOnline: true, loadedModels: loaded, latencyMs: ms, contextLength: ctxLen)
+            return LMStudioStatus(isOnline: true, needsAuth: false, loadedModels: loaded, latencyMs: ms, contextLength: ctxLen)
         } catch {
             return nil
         }

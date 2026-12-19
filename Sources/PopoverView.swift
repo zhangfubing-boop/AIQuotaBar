@@ -82,7 +82,7 @@ struct PopoverView: View {
                 .foregroundStyle(quotaStore.colorTheme.geminiColor)
             Text("AIQuotaBar")
                 .font(.system(size: 14, weight: .semibold))
-            Text("v1.3.4")
+            Text("v1.3.5")
                 .font(.system(size: 10, weight: .medium))
                 .padding(.horizontal, 6)
                 .padding(.vertical, 2)
@@ -669,7 +669,7 @@ private struct SystemCardView: View {
                 )
             }
 
-            LMStudioStatusRow(status: systemMonitor.lmStudio)
+            LMStudioStatusRow(status: systemMonitor.lmStudio, onConfigureToken: { systemMonitor.promptLMStudioToken() })
 
             HStack(spacing: 10) {
                 HStack(spacing: 4) {
@@ -720,14 +720,17 @@ private struct MetricMiniCard: View {
 
 private struct LMStudioStatusRow: View {
     let status: LMStudioStatus
+    let onConfigureToken: () -> Void
 
     private var dotColor: Color {
         if !status.isOnline { return .secondary.opacity(0.45) }
+        if status.needsAuth { return .orange }
         return status.primaryModel != nil ? .mint : .orange
     }
 
     private var rightText: String {
         if !status.isOnline { return "未启动" }
+        if status.needsAuth { return "需鉴权" }
         if let ms = status.latencyMs {
             return status.primaryModel != nil ? "在线 · \(ms)ms" : "待机 · \(ms)ms"
         }
@@ -737,6 +740,9 @@ private struct LMStudioStatusRow: View {
     private var tooltipText: String {
         if !status.isOnline {
             return "本机 LM Studio 本地服务（localhost:1234）未运行"
+        }
+        if status.needsAuth {
+            return "LM Studio 服务在线，但开启了 API Token 鉴权；点右侧「填 Token」即可读取已加载模型"
         }
         if status.loadedModels.isEmpty {
             return "LM Studio 服务在线，当前未加载模型"
@@ -755,7 +761,11 @@ private struct LMStudioStatusRow: View {
                 .frame(width: 6, height: 6)
             Text("LM Studio")
                 .font(.system(size: 10, weight: .semibold))
-            if let model = status.primaryModel {
+            if status.needsAuth {
+                Text("服务在线 · 需 Token")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.orange)
+            } else if let model = status.primaryModel {
                 Text(model)
                     .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(.primary.opacity(0.85))
@@ -767,9 +777,30 @@ private struct LMStudioStatusRow: View {
                     .foregroundStyle(.secondary)
             }
             Spacer(minLength: 4)
-            Text(rightText)
-                .font(.system(size: 10, weight: .medium).monospacedDigit())
-                .foregroundStyle(status.isOnline ? (status.primaryModel != nil ? Color.mint : Color.orange) : Color.secondary)
+            if status.needsAuth {
+                Button(action: onConfigureToken) {
+                    Text("填 Token")
+                        .font(.system(size: 10, weight: .semibold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.orange.opacity(0.18), in: Capsule())
+                        .foregroundStyle(.orange)
+                }
+                .buttonStyle(.plain)
+            } else {
+                Text(rightText)
+                    .font(.system(size: 10, weight: .medium).monospacedDigit())
+                    .foregroundStyle(status.isOnline ? (status.primaryModel != nil ? Color.mint : Color.orange) : Color.secondary)
+                if status.isOnline {
+                    Button(action: onConfigureToken) {
+                        Image(systemName: "key")
+                            .font(.system(size: 9))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("修改或清除 LM Studio API Token")
+                }
+            }
         }
         .padding(.horizontal, 7)
         .padding(.vertical, 5)

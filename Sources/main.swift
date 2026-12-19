@@ -193,6 +193,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if vis.showLMStudio {
             let dotColor: NSColor = {
                 if !lmStudio.isOnline { return NSColor.tertiaryLabelColor }
+                if lmStudio.needsAuth { return NSColor.systemOrange }
                 return lmStudio.primaryModel != nil
                     ? NSColor(calibratedRed: 0.20, green: 0.85, blue: 0.72, alpha: 1.0)
                     : NSColor.systemOrange

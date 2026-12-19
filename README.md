@@ -1,4 +1,4 @@
-# AIQuotaBar (v1.3.3)
+# AIQuotaBar (v1.3.4)
 
 轻量级原生 macOS（Apple Silicon）状态栏小工具，使用纯 SwiftUI + AppKit + IOKit 编写，零第三方依赖。
 

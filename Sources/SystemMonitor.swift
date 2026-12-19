@@ -107,7 +107,7 @@ final class SystemMonitor: ObservableObject {
         }
 
         lmStudioTimer?.invalidate()
-        lmStudioTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
+        lmStudioTimer = Timer.scheduledTimer(withTimeInterval: 10.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 await self?.probeLMStudio()
             }
@@ -223,12 +223,12 @@ final class SystemMonitor: ObservableObject {
     }
 
     func probeLMStudio() async {
-        if let v0 = await fetchLMStudioV0() {
-            lmStudio = v0
+        if let v1 = await fetchLMStudioAPIv1() {
+            lmStudio = v1
             return
         }
-        if let v1 = await fetchLMStudioV1() {
-            lmStudio = v1
+        if let v0 = await fetchLMStudioV0() {
+            lmStudio = v0
             return
         }
         lmStudio = LMStudioStatus(isOnline: false, loadedModels: [], latencyMs: nil, contextLength: nil)
@@ -241,6 +241,49 @@ final class SystemMonitor: ObservableObject {
         comps.port = 1234
         comps.path = path
         return comps.url
+    }
+
+    // LM Studio REST API v1: GET /api/v1/models
+    // Response: { "models": [ { "key": "...", "display_name": "...", "loaded_instances": [ { "id": "...", "config": { "context_length": ... } } ] } ] }
+    private func fetchLMStudioAPIv1() async -> LMStudioStatus? {
+        guard let url = makeLocalURL(path: "/api/v1/models") else { return nil }
+        var req = URLRequest(url: url)
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        let start = Date()
+        do {
+            let (data, resp) = try await Self.localSession.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let models = json["models"] as? [[String: Any]] else {
+                return nil
+            }
+            let ms = max(1, Int((Date().timeIntervalSince(start) * 1000.0).rounded()))
+            var loaded: [String] = []
+            var ctxLen: Int? = nil
+
+            for item in models {
+                guard let instances = item["loaded_instances"] as? [[String: Any]], !instances.isEmpty else {
+                    continue
+                }
+                let fallbackName = (item["key"] as? String)
+                    ?? (item["display_name"] as? String)
+                    ?? (item["id"] as? String)
+                for inst in instances {
+                    let id = (inst["id"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? fallbackName
+                    if let id, !loaded.contains(id) {
+                        loaded.append(id)
+                    }
+                    if ctxLen == nil,
+                       let cfg = inst["config"] as? [String: Any],
+                       let c = cfg["context_length"] as? Int {
+                        ctxLen = c
+                    }
+                }
+            }
+            return LMStudioStatus(isOnline: true, loadedModels: loaded, latencyMs: ms, contextLength: ctxLen)
+        } catch {
+            return nil
+        }
     }
 
     private func fetchLMStudioV0() async -> LMStudioStatus? {
@@ -269,26 +312,6 @@ final class SystemMonitor: ObservableObject {
                 }
             }
             return LMStudioStatus(isOnline: true, loadedModels: loaded, latencyMs: ms, contextLength: ctxLen)
-        } catch {
-            return nil
-        }
-    }
-
-    private func fetchLMStudioV1() async -> LMStudioStatus? {
-        guard let url = makeLocalURL(path: "/v1/models") else { return nil }
-        var req = URLRequest(url: url)
-        req.cachePolicy = .reloadIgnoringLocalCacheData
-        let start = Date()
-        do {
-            let (data, resp) = try await Self.localSession.data(for: req)
-            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let list = json["data"] as? [[String: Any]] else {
-                return nil
-            }
-            let ms = max(1, Int((Date().timeIntervalSince(start) * 1000.0).rounded()))
-            let ids = list.compactMap { $0["id"] as? String }.filter { !$0.isEmpty }
-            return LMStudioStatus(isOnline: true, loadedModels: ids, latencyMs: ms, contextLength: nil)
         } catch {
             return nil
         }
